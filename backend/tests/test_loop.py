@@ -32,7 +32,7 @@ from conftest import (
 
 import caobunga
 from caobunga import finish, launch, loop, prompt, report, run_echo, wait
-from caobunga.errors import GitUnreadable, NoTaskError, Unlaunchable, UserError
+from caobunga.errors import GitUnreadable, NoTaskError, RunInterrupted, Unlaunchable, UserError
 from caobunga.flaitron import (
     FT_TASK_SKILL_DIR_REL,
     PARK_UNCOMMITTED,
@@ -56,11 +56,14 @@ from caobunga.models import (
     RegistryRecord,
     RunRecord,
     StopReason,
+    Suite,
+    SuiteVerb,
     utc_now,
 )
 from caobunga.prompt import FOLLOWUP_FILE, FOREGROUND_ONLY, PARK_CHECK, PINNED_SKILL, worker_message
 from caobunga.store import Store
 from caobunga.suite import SuiteRun
+from caobunga.usage import ProviderUsage
 from caobunga.worker import STATUS_EXITED, Session
 
 # The pinned-skill cue (CBN-291) as each layout renders it: a seeded
@@ -144,15 +147,15 @@ def test_gated_writes_closed_run(tmp_path: Path, caobunga_home: Path) -> None:
     assert result.next_task == "CBN-012"
     assert result.plan_model == "medium"
     assert result.tasknote_path == ".flaitron/tasknote/archive/cbn/CBN-011.md"
-    assert result.provider == "codex"
-    assert result.model == "gpt-6.1-sol"
+    assert result.provider == "claude_code"
+    assert result.model == "opus"
     assert fake.created is not None
-    assert fake.created["provider"] == "codex"
-    assert fake.created["model"] == "gpt-6.1-sol"
+    assert fake.created["provider"] == "claude_code"
+    assert fake.created["model"] == "opus"
     loaded = store.last_run("app")
     assert loaded is not None
     assert loaded.task_id == "CBN-011"
-    assert loaded.model == "gpt-6.1-sol"
+    assert loaded.model == "opus"
     assert result.effort == "medium"
     assert loaded.effort == "medium"
     assert fake.messages == [
@@ -411,8 +414,8 @@ def test_timeout_writes_failed(tmp_path: Path, caobunga_home: Path) -> None:
     assert result.outcome is Outcome.FAILED
     assert "timed out" in result.summary
     assert result.commit_sha is None
-    assert result.provider == "codex"
-    assert result.model == "gpt-6.1-sol"
+    assert result.provider == "claude_code"
+    assert result.model == "opus"
 
 
 def test_worker_exit_without_close_writes_failed(tmp_path: Path, caobunga_home: Path) -> None:
@@ -1139,12 +1142,207 @@ def test_non_green_baseline_refuses_before_launch(
     assert caught.value.exit_code == 2
     (log,) = store.suites_dir("app").glob("*-CBN-011-baseline.log")
     message = str(caught.value)
+    assert "invocation finished — no worker ran" in message
     assert f"baseline is {verdict} on the clean tree before launch ({detail})" in message
+    assert "onto a failure it did not cause" in message
+    assert "still printing passes" not in message
     assert f"suite log: {log}" in message
     assert not fake.launches
     assert store.list_runs("app") == []
     assert any(line.startswith(f"baseline: {verdict} — test ") for line in lines)
     assert f"eligibility: CBN-011 allow withdrawn: baseline-{verdict} — not launching" in lines
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "ok",
+        "ok   still going",
+        "ok   reports the API error",
+        "PASSED test_foo",
+        "PASS test_foo",
+        "✓ named",
+        "✔ named",
+    ],
+)
+def test_baseline_timeout_passing_tail_names_the_ceiling(
+    tmp_path: Path, caobunga_home: Path, detail: str
+) -> None:
+    """CBN-470. A ceiling kill whose last line is still a pass says so, and a test
+    title that contains "error" does not turn that pass into a failure."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+    fake = FakeWorker()
+
+    def runner(_root: Path, _store: Store) -> SuiteRun:
+        return SuiteRun(
+            suite=Suite.from_verbs(
+                [
+                    SuiteVerb(verb="test", duration=600.0, timed_out=True, detail=detail),
+                    SuiteVerb(verb="lint", exit_code=0, duration=53.7),
+                    SuiteVerb(verb="typecheck", exit_code=0, duration=6.3),
+                ]
+            ),
+            log="verdict: timeout\n",
+        )
+
+    with fake as worker, pytest.raises(UserError) as caught:
+        _run("app", store=store, worker=worker, poll_interval=0, timeout=2, run_suite=runner)
+    message = str(caught.value)
+    assert "invocation finished — no worker ran" in message
+    assert "`just test` hit its 600s ceiling" in message
+    assert "still printing passes" in message
+    assert "onto a failure it did not cause" not in message
+    assert not fake.launches
+
+
+@pytest.mark.parametrize("detail", [None, "1 failed", "not ok   boom", "ERROR: hung"])
+def test_baseline_timeout_without_passing_tail_keeps_the_fix_sentence(
+    tmp_path: Path, caobunga_home: Path, detail: str | None
+) -> None:
+    """CBN-470. A timeout that did not leave a pass prefix stays a fix-it refusal."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+
+    def runner(_root: Path, _store: Store) -> SuiteRun:
+        return SuiteRun(
+            suite=Suite.from_verbs(
+                [
+                    SuiteVerb(verb="test", duration=600.0, timed_out=True, detail=detail),
+                    SuiteVerb(verb="lint", exit_code=0, duration=0.2),
+                    SuiteVerb(verb="typecheck", exit_code=0, duration=0.4),
+                ]
+            ),
+            log="verdict: timeout\n",
+        )
+
+    with FakeWorker() as worker, pytest.raises(UserError) as caught:
+        _run("app", store=store, worker=worker, poll_interval=0, timeout=2, run_suite=runner)
+    message = str(caught.value)
+    assert "invocation finished — no worker ran" in message
+    assert "onto a failure it did not cause" in message
+    assert "still printing passes" not in message
+
+
+def test_baseline_timeout_names_every_passing_tail(tmp_path: Path, caobunga_home: Path) -> None:
+    """CBN-470. Two timed-out verbs with pass tails are both named."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+
+    def runner(_root: Path, _store: Store) -> SuiteRun:
+        return SuiteRun(
+            suite=Suite.from_verbs(
+                [
+                    SuiteVerb(verb="test", duration=600.0, timed_out=True, detail="ok"),
+                    SuiteVerb(verb="lint", duration=120.4, timed_out=True, detail="✓ lint"),
+                    SuiteVerb(verb="typecheck", exit_code=0, duration=0.4),
+                ]
+            ),
+            log="verdict: timeout\n",
+        )
+
+    with FakeWorker() as worker, pytest.raises(UserError) as caught:
+        _run("app", store=store, worker=worker, poll_interval=0, timeout=2, run_suite=runner)
+    message = str(caught.value)
+    assert "`just test` hit its 600s ceiling and `just lint` hit its 120.4s ceiling" in message
+    assert "those verbs finish under their ceilings" in message
+
+
+def test_baseline_red_verb_keeps_the_fix_sentence_beside_a_passing_timeout(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-470. A real failure beside a passing-tail timeout stays a fix-it refusal."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+
+    def runner(_root: Path, _store: Store) -> SuiteRun:
+        return SuiteRun(
+            suite=Suite.from_verbs(
+                [
+                    SuiteVerb(verb="test", duration=600.0, timed_out=True, detail="ok"),
+                    SuiteVerb(verb="lint", exit_code=1, duration=1.5, detail="1 failed"),
+                    SuiteVerb(verb="typecheck", exit_code=0, duration=0.4),
+                ]
+            ),
+            log="verdict: red\n",
+        )
+
+    with FakeWorker() as worker, pytest.raises(UserError) as caught:
+        _run("app", store=store, worker=worker, poll_interval=0, timeout=2, run_suite=runner)
+    message = str(caught.value)
+    assert "invocation finished — no worker ran" in message
+    assert "baseline is red" in message
+    assert "onto a failure it did not cause" in message
+    assert "still printing passes" not in message
+
+
+def test_baseline_heartbeat_stages_the_verb_before_refusal(
+    tmp_path: Path, caobunga_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CBN-470. The pre-dispatch suite uses the post-close heartbeat, staged baseline
+    then baseline {verb}, and still refuses before any worker exists."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+    starts: list[float | None] = []
+    stages: list[str] = []
+
+    class Recording:
+        def __init__(self, echo: object, started: float | None) -> None:
+            starts.append(started)
+            object.__setattr__(self, "echo", echo)
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if name == "stage":
+                stages.append(str(value))
+            object.__setattr__(self, name, value)
+
+        def __enter__(self) -> Recording:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def fleet(
+        _root: Path,
+        _st: Store,
+        *,
+        on_wait: Callable[[], None] | None = None,
+        on_verb: Callable[[str], None] | None = None,
+    ) -> SuiteRun:
+        if on_verb is not None:
+            on_verb("test")
+        return SuiteRun(
+            suite=Suite.from_verbs(
+                [
+                    SuiteVerb(verb="test", duration=600.0, timed_out=True),
+                    SuiteVerb(verb="lint", exit_code=0, duration=0.2),
+                    SuiteVerb(verb="typecheck", exit_code=0, duration=0.4),
+                ]
+            ),
+            log="verdict: timeout\n",
+        )
+
+    monkeypatch.setattr("caobunga.loop.SuiteHeartbeat", Recording)
+    monkeypatch.setattr("caobunga.finish.run_fleet_suite", fleet)
+    fake = FakeWorker()
+    with fake as worker, pytest.raises(UserError):
+        _run(
+            "app",
+            store=store,
+            worker=worker,
+            poll_interval=0,
+            timeout=2,
+            run_suite=None,
+        )
+    assert not fake.launches
+    (started,) = starts
+    assert isinstance(started, float)
+    assert stages == ["baseline", "baseline test"]
 
 
 def test_green_baseline_runs_once_per_drain(tmp_path: Path, caobunga_home: Path) -> None:
@@ -1253,7 +1451,8 @@ def test_baseline_rereads_head_and_tree_before_launch(tmp_path: Path, caobunga_h
     fake = FakeWorker()
 
     def operator_commits(root: Path, st: Store) -> SuiteRun:
-        if not fake.launches:
+        if not fake.launches and not (repo / "operator.txt").exists():
+            # Once: the baseline re-measures the moved HEAD (CBN-510).
             (repo / "operator.txt").write_text("x\n", encoding="utf-8")
             _commit(repo, "operator: land during the baseline")
         return _green_suite(root, st)
@@ -1841,6 +2040,68 @@ def test_dirty_read_git_hang_refuses_unlaunchable(
     assert receipt.legacy_exit_code == 5
 
 
+@pytest.mark.parametrize(
+    ("pins", "code"),
+    [({"providers": ["codex"]}, 5), ({"provider": "bogus"}, 2)],
+    ids=["unavailable", "config"],
+)
+def test_preflight_pick_refuses_before_the_baseline_suite(
+    tmp_path: Path, caobunga_home: Path, pins: dict[str, object], code: int
+) -> None:
+    """CBN-513: no pickable provider refuses at `provider` without spending a suite."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, **pins)  # type: ignore[arg-type]
+    suites: list[Path] = []
+
+    def suite(root: Path, st: Store) -> SuiteRun:
+        suites.append(root)
+        return _green_suite(root, st)
+
+    fake = FakeWorker()
+    with fake as worker:
+        receipt = loop.execute_invocation(
+            "app",
+            store=store,
+            worker=worker,
+            poll_interval=0,
+            timeout=2,
+            usage=_usage("claude_code"),
+            run_suite=suite,
+        )
+    assert receipt.stop_reason == "provider"
+    assert receipt.legacy_exit_code == code
+    assert suites == []
+    assert fake.created is None
+
+
+def test_preflight_probe_is_the_one_the_launch_picks_from(
+    tmp_path: Path, caobunga_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CBN-513: with no injected usage, one probe serves the preflight and the launch.
+
+    A second probe after the worktree and baseline could refuse where the
+    preflight passed, retaining `wt-<ID>` after all.
+    """
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+    probes: list[None] = []
+
+    def probe(*_args: object, **_kwargs: object) -> list[ProviderUsage]:
+        probes.append(None)
+        return _usage() if len(probes) == 1 else []
+
+    monkeypatch.setattr("caobunga.usage.probe_all", probe)
+    monkeypatch.setattr("caobunga.picker.probe_all", probe)
+    fake = FakeWorker()
+    with _closing_client(fake, lambda _msg: _close_worker(repo)) as worker:
+        result = _run("app", store=store, worker=worker, poll_interval=0, timeout=2, usage=None)
+    assert result is not None
+    assert result.outcome is Outcome.CLOSED
+    assert len(probes) == 1
+
+
 def test_git_unreadable_receipt_names_recovery_and_skips_snapshot_reads(
     tmp_path: Path, caobunga_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1995,6 +2256,32 @@ def test_registry_change_on_interrupt_names_files_on_receipt(
     assert receipt.stop_reason == "interrupted"
     assert receipt.legacy_exit_code == 130
     assert any("no task record carries it: projects/app.yaml." in step for step in receipt.recovery)
+
+
+def test_execute_run_interrupt_after_record_written_carries_it(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-502: a ^C after the run record is written re-raises with that record attached."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+
+    def interrupt(_store: Store, _run: object) -> Path:
+        raise KeyboardInterrupt
+
+    with FakeWorker() as worker, pytest.raises(RunInterrupted) as caught:
+        loop.execute_run(
+            "app",
+            store=store,
+            worker=worker,
+            usage=_usage(),
+            poll_interval=0,
+            timeout=2,
+            run_suite=_green_suite,
+            publish_status=interrupt,
+        )
+    assert caught.value.record.task_id == "CBN-011"
+    assert isinstance(caught.value.__cause__, KeyboardInterrupt)
 
 
 def test_dirty_read_nonzero_status_still_refuses_exit_2(
@@ -2588,6 +2875,7 @@ WAIT_SURFACE = {
     "caobunga/launch.py": frozenset({"is_usage_limit_line", "wait_for_close"}),
     "caobunga/finish.py": frozenset({"SuiteHeartbeat", "settle_worker"}),
     "caobunga/loop.py": frozenset({"DEFAULT_POLL", "SETTLE_GRACE", "SuiteHeartbeat"}),
+    "caobunga/recovery.py": frozenset({"is_usage_limit_line"}),
     "tests/test_finish.py": frozenset({"SuiteHeartbeat"}),
     "tests/test_launch.py": frozenset(
         {"ACTIVITY_MAX", "SuiteHeartbeat", "format_elapsed", "settle_worker", "wait_for_close"}
@@ -2606,6 +2894,7 @@ LAUNCH_SURFACE = {
             "attribution",
             "launch_posture",
             "launch_until_close",
+            "preflight_pick",
             "retire_session",
             "shutdown_session",
         }
@@ -2626,18 +2915,20 @@ FINISH_SURFACE = {
 RUN_ECHO_SURFACE = {
     "caobunga/loop.py": frozenset(
         {
+            "baseline_refusal_message",
+            "baseline_unsettled_message",
             "denial_codes",
             "echo_eligibility",
             "echo_observe",
             "echo_unparsed",
             "no_task_message",
-            "non_green_verbs",
             "outcome_exit_detail",
             "run_tally",
             "suite_exit_detail",
             "unpinned_exit_detail",
         }
     ),
+    "tests/test_receipts.py": frozenset({"baseline_unsettled_message"}),
 }
 
 #: Names each importer takes `from caobunga.report`, exact in both directions,

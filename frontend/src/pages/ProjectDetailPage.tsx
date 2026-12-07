@@ -213,7 +213,7 @@ export default function ProjectDetailPage() {
         </h2>
         {!current ? (
           <p className="pb-2 text-sm text-slate-500">
-            No in-progress Flaitron task.
+            No in-progress flaitron task.
           </p>
         ) : (
           <dl>
@@ -242,7 +242,7 @@ export default function ProjectDetailPage() {
         </h2>
         {!coverage ? (
           <p className="pb-2 text-sm text-slate-500">
-            Project path unreadable — no Flaitron PLAN to read.
+            Project path unreadable — no flaitron PLAN to read.
           </p>
         ) : (
           <>

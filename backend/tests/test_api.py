@@ -68,7 +68,7 @@ COVERAGE_PLAN = """# sample
 
 
 @pytest.fixture
-def api_client(caobunga_home: Path) -> TestClient:  # noqa: ARG001
+def api_client(caobunga_home: Path) -> TestClient:
     return TestClient(app, base_url="http://127.0.0.1")
 
 

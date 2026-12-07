@@ -1,4 +1,4 @@
-"""Read a Flaitron project: PLAN.md + open tasknotes → next-task candidate."""
+"""Read a flaitron project: PLAN.md + open tasknotes → next-task candidate."""
 
 from __future__ import annotations
 
@@ -213,6 +213,9 @@ from caobunga.flaitron.tasknote import (
     extract_summary as extract_summary,
 )
 from caobunga.flaitron.tasknote import (
+    extract_unattended_candidates as extract_unattended_candidates,
+)
+from caobunga.flaitron.tasknote import (
     is_descoped as is_descoped,
 )
 from caobunga.flaitron.tasknote import (
@@ -257,7 +260,7 @@ def read_project(
         raise UserError(f"not a directory: {root}")
     plan_path = repo / PLAN_REL
     if not plan_path.is_file():
-        raise UserError(f"not a Flaitron project (missing {PLAN_REL}): {repo}")
+        raise UserError(f"not a flaitron project (missing {PLAN_REL}): {repo}")
     try:
         markdown = plan_path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
@@ -285,7 +288,7 @@ def try_read_project(root: Path, retained: Collection[str] = ()) -> ProjectRead 
     """`read_project` under the skip-not-fail policy: an unreadable repo is None.
 
     The reports read every registered path on one request (§"Status API"), and a
-    path that has moved, been deleted, or never held a Flaitron project must cost
+    path that has moved, been deleted, or never held a flaitron project must cost
     that one row rather than the whole response. Callers render the null state.
 
     It exists so the CLI and the API share one wrapper *and* one read per project

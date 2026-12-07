@@ -44,23 +44,23 @@ def report(
         # The card write is the less important of the two surfaces, so its
         # failure is held and re-raised at the end rather than skipping the
         # rollup (CBN-EPIC-9.5 F4).
-        github_error: Exception | None = None
+        card_error: Exception | None = None
         try:
             if publish is not None:
                 status_path = publish(store, run)
             else:
                 status_path = write_status_card(store, run, parked=parked)
         except (UserError, WorkerError) as exc:
-            github_error = exc
+            card_error = exc
             if echo is not None:
                 echo(f"card: failed: {exc}")
         else:
             if echo is not None:
                 echo(f"card: {status_path}")
         _rollup(store, root, run, echo)
-        if github_error is not None:
+        if card_error is not None:
             # Every other surface landed; still escalate (v1 failure policy).
-            raise ReportError(str(github_error), run) from github_error  # noqa: TRY301
+            raise ReportError(str(card_error), run) from card_error  # noqa: TRY301
     except ReportError:
         raise
     except (UserError, WorkerError) as exc:

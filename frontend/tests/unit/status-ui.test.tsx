@@ -866,7 +866,7 @@ describe("ProjectDetailPage", () => {
       await screen.findByRole("heading", { name: "Marker coverage" }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("Project path unreadable — no Flaitron PLAN to read."),
+      screen.getByText("Project path unreadable — no flaitron PLAN to read."),
     ).toBeInTheDocument();
   });
 

@@ -143,6 +143,7 @@ const RUN_RECORD_KEYS = keysOf<RunRecord>({
   summary: true,
   follow_ups: true,
   new_rows: true,
+  unattended_candidates: true,
   marked_tasks: true,
   log_path: true,
   foreign_commits: true,

@@ -150,6 +150,7 @@ Exit codes worth naming back to the operator (`docs/CONTRACT.md` §"Exit codes")
 | `3` | No next task — the PLAN is exhausted or nothing is eligible |
 | `4` | Worker or orchestrator failure — **escalate to the operator**; do not retry |
 | `5` | Unlaunchable — no installed or pickable provider, `git` hung or is missing, or no `just` for the pre-launch baseline; fix this machine, not the repo |
+| `130` | Interrupted — `^C`, SIGHUP or SIGTERM; the receipt says `interrupted` and its recovery steps name what to reconcile before rerunning |
 | `1` | Unexpected — **escalate to the operator** |
 
 `4` escalates. v1 has no automatic retries, and adding one here would be

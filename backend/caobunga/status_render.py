@@ -13,16 +13,18 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
+from typing import TYPE_CHECKING
 
 import yaml
 
 from caobunga import pins
-from caobunga.flaitron import PLAN_REL, Coverage, Denial, TriageClass
+from caobunga.flaitron import PLAN_REL, Coverage, Denial, PlanTask, TriageClass, queue_denial
 from caobunga.git import DIRT_SAMPLE
 from caobunga.models import (
     ExecutionTier,
     InvocationResult,
+    Outcome,
     RegistryRecord,
     RetainedWorktree,
     RunRecord,
@@ -31,6 +33,9 @@ from caobunga.models import (
 )
 from caobunga.presence import TreeState
 from caobunga.retained import unlanded
+
+if TYPE_CHECKING:
+    from caobunga.invocation import BaselineStreak
 
 # The seed block's commit hint carries a message so pasting it opens no editor (CBN-355).
 _SEED_COMMIT_MSG = "chore: seed [unattended] markers"
@@ -41,7 +46,27 @@ def dump_run_record(record: RunRecord) -> str:
     return yaml.safe_dump(record.model_dump(mode="json", exclude_none=True), sort_keys=False)
 
 
-def outcome_cell(last: RunRecord | None) -> str:
+def park_closed(last: RunRecord | None, tasks: Sequence[PlanTask] | None) -> bool:
+    """The last run parked, and its row is now `[x]` in the PLAN read (CBN-491).
+
+    The operator often closes a parked row attended, days later; the run record
+    never learns that, so the fleet table kept saying `blocked`. Read from the
+    `ProjectRead.tasks` the caller already holds — no tasknote read. A row
+    rotated into `PLAN-ARCHIVE.md` is absent here and stays rendered as a park.
+    """
+    if last is None or last.outcome is not Outcome.BLOCKED or tasks is None:
+        return False
+    return any(task.task_id == last.task_id and task.completed for task in tasks)
+
+
+def format_park_closed(last: RunRecord | None, tasks: Sequence[PlanTask] | None) -> list[str]:
+    """`status <id>`'s `last outcome:` line, printed only for a since-closed park (CBN-491)."""
+    if not park_closed(last, tasks):
+        return []
+    return [f"last outcome: {outcome_cell(last, tasks)}"]
+
+
+def outcome_cell(last: RunRecord | None, tasks: Sequence[PlanTask] | None = None) -> str:
     """Fleet-table form: the last run's outcome, with its park reason appended when set.
 
     A `blocked` outcome carries no further detail on its own, so every parked
@@ -51,15 +76,18 @@ def outcome_cell(last: RunRecord | None) -> str:
     (CBN-187). Appending the code follows `coverage_cell`'s
     parenthetical-affix idiom rather than adding a column. An isolated closure
     main did not get reads `closed (not landed)` (CBN-EPIC-450.6): the task
-    closed on its branch, and main does not have it.
+    closed on its branch, and main does not have it. A park whose row the
+    operator has since closed reads `blocked (<code>) → closed` (CBN-491).
     """
     if last is None:
         return "—"
     if last.park_reason:
-        return f"{last.outcome.value} ({last.park_reason})"
-    if unlanded(last):
+        cell = f"{last.outcome.value} ({last.park_reason})"
+    elif unlanded(last):
         return f"{last.outcome.value} (not landed)"
-    return last.outcome.value
+    else:
+        cell = last.outcome.value
+    return f"{cell} → closed" if park_closed(last, tasks) else cell
 
 
 def suite_cell(last: RunRecord | None) -> str:
@@ -246,6 +274,11 @@ def stale_lines(
             line += f"; landed since start: {_landed_count(landed[receipt.receipt_id])}"
         lines.append(line)
     return lines
+
+
+def baseline_streak_text(streak: BaselineStreak) -> str:
+    """`baseline red since {time} ({N} refusals)`: the wording every surface shares (CBN-472)."""
+    return f"baseline red since {iso_z(streak.since)} ({streak.refusals} refusals)"
 
 
 def format_retained(record: RegistryRecord, entries: list[RetainedWorktree] | None) -> list[str]:
@@ -515,7 +548,14 @@ def _seed_command_lines(denial: Denial, plan: str = PLAN_REL.as_posix()) -> list
 
 
 def format_seed_block(coverage: Coverage, path: str) -> list[str]:
-    """One paste-ready, idempotent shell block seeding every `unmarked` fix (CBN-157).
+    """One paste-ready, idempotent shell block seeding every `obvious` `unmarked` fix (CBN-157).
+
+    **`obvious` only (CBN-481), as `format_fleet_seed` does (CBN-348).** Since
+    CBN-361 a clause 3 keyword miss is `needs-judgment`, so a block that seeded
+    both classes pasted edits for rows the mirrored predicate never cleared. A
+    `needs-judgment` row with a `seeded_line` is counted in one trailing note
+    instead (the whole output when nothing else is pasteable); its per-denial
+    `seed:` row still prints, so the operator's own mark remains the act.
 
     The `seed:` row inside each denial (`_denial_lines`) is elided to
     `_ROW_BUDGET` and its leading whitespace is not reproduced there, so it
@@ -541,9 +581,18 @@ def format_seed_block(coverage: Coverage, path: str) -> list[str]:
     `path`; Caobunga writes nothing into a target repo either way
     (`docs/CONTRACT.md` §"Marker coverage" — read-only in both directions).
     """
-    edits = [line for denial in coverage.denials for line in _seed_command_lines(denial)]
+    obvious = [d for d in coverage.denials if d.triage is TriageClass.OBVIOUS]
+    left_out = sum(
+        1 for d in coverage.denials if d.triage is not TriageClass.OBVIOUS and d.seeded_line
+    )
+    edits = [line for denial in obvious for line in _seed_command_lines(denial)]
+    note = (
+        [f"  # {left_out} needs-judgment row(s) not in this seed block; read their triage: line"]
+        if left_out
+        else []
+    )
     if not edits:
-        return []
+        return note
     lines = [f"  seed — paste into a shell rooted at {path}:"]
     lines.extend(edits)
     lines.append(f"  # then: git -C {shlex.quote(path)} diff --stat")
@@ -552,7 +601,7 @@ def format_seed_block(coverage: Coverage, path: str) -> list[str]:
         f'git -C {shlex.quote(path)} commit -m "{_SEED_COMMIT_MSG}" '
         f"-- {PLAN_REL.as_posix()}"
     )
-    return lines
+    return [*lines, *note]
 
 
 def format_fleet_seed(repos: Sequence[tuple[str, str, Coverage | None]]) -> list[str]:
@@ -612,7 +661,45 @@ def format_fleet_seed(repos: Sequence[tuple[str, str, Coverage | None]]) -> list
     return lines
 
 
-def format_drift(drift: Sequence[Denial], baseline: RunRecord | None) -> list[str]:
+def baseline_off_queue(
+    tasks: Sequence[PlanTask],
+    baseline: Collection[str],
+    retained: Collection[str],
+    drift: Sequence[Denial],
+) -> list[str]:
+    """Baseline rows that cannot dispatch for a reason that is not marker drift (CBN-467).
+
+    `marker_drift` is scoped to the open launch queue and sees no `retained`
+    ids, so a row that closed, left the queue, rotated out of PLAN, or waits on
+    a `wt-<ID>` branch is absent from its answer. That absence means "not
+    evaporated", not "still dispatches" — the headline cannot count it as armed.
+    Each entry is `ID (reason)`, in baseline order; rows already reported as
+    drift are left to that list.
+    """
+    by_id = {t.task_id: t for t in tasks}
+    drifted = {d.task_id for d in drift}
+    out: list[str] = []
+    for task_id in baseline:
+        if task_id in drifted:
+            continue
+        task = by_id.get(task_id)
+        if task is None:
+            why = "not in PLAN"
+        elif (denial := queue_denial(task)) is not None:
+            why = denial.split(" —")[0]
+        elif task_id in retained:
+            why = "retained"
+        else:
+            continue
+        out.append(f"{task_id} ({why})")
+    return out
+
+
+def format_drift(
+    drift: Sequence[Denial],
+    baseline: RunRecord | None,
+    off_queue: Sequence[str] = (),
+) -> list[str]:
     """Detail-form marker drift: one headline, then a block per drifted row.
 
     **Always emits a line**, even when there is nothing to report (CBN-125). A
@@ -625,22 +712,36 @@ def format_drift(drift: Sequence[Denial], baseline: RunRecord | None) -> list[st
     The baseline is named by the run that recorded it, so the operator can see
     *how old* the comparison is — a diff against a run from three weeks ago says
     something different from one against this morning's.
+
+    `off_queue` (`baseline_off_queue`, CBN-467) names baseline rows that are not
+    drift but do not dispatch either; the headline never counts them as armed.
     """
     if baseline is None or not baseline.marked_tasks:
         return ["drift: (no baseline — no run record carries a marked set)"]
     since = f"{baseline.task_id}, {iso_z(baseline.closed_at)}"
     armed = len(baseline.marked_tasks)
     if not drift:
-        return [f"drift: none — all {armed} row(s) marked at the last run ({since}) still dispatch"]
+        if not off_queue:
+            return [
+                f"drift: none — all {armed} row(s) marked at the last run ({since}) still dispatch"
+            ]
+        return [
+            f"drift: none — {armed - len(off_queue)} of {armed} row(s) marked at the last run "
+            f"({since}) still dispatch; {len(off_queue)} do not: {', '.join(off_queue)}"
+        ]
     lines = [
         f"drift: {len(drift)} of {armed} row(s) marked at the last run ({since}) no longer dispatch"
     ]
     for denial in drift:
         lines.extend(_denial_lines(denial))
+    if off_queue:
+        lines.append(f"  not drift, also not dispatching: {', '.join(off_queue)}")
     return lines
 
 
-def format_new_rows(baseline: RunRecord | None) -> list[str]:
+def format_new_rows(
+    baseline: RunRecord | None, tasks: Sequence[PlanTask] | None = None
+) -> list[str]:
     """Detail-form new-row report: the headline, then one line per row (CBN-138.3).
 
     **Always emits a line**, on CBN-125's rule — a report that renders nothing
@@ -655,6 +756,12 @@ def format_new_rows(baseline: RunRecord | None) -> list[str]:
     is. A row seeded since still prints as it was observed; `coverage:` above is
     the surface that answers the current question.
 
+    The one live check is existence (CBN-482): given the current `tasks`, a row
+    whose id has since closed or left the plan (renamed, rotated away) prints
+    that fact with no seed hint — advice to seed a row that cannot dispatch is
+    wrong, not merely stale — and drops out of the `unmarked` count. `tasks=None`
+    (an unreadable plan) skips the check and prints every row as observed.
+
     The fleet table is deliberately untouched. A new unmarked row already lands in
     the coverage cell's `denied` count, and that cell's affix run is documented as
     what the report *cannot vouch for* — a row it can see and name is not that.
@@ -665,12 +772,39 @@ def format_new_rows(baseline: RunRecord | None) -> list[str]:
     rows = baseline.new_rows
     if not rows:
         return [f"new rows: none filed during the last run ({since})"]
-    unmarked = sum(1 for row in rows if not row.unattended)
-    lines = [f"new rows: {len(rows)} filed during the last run ({since}), {unmarked} unmarked"]
+    current = None if tasks is None else {task.task_id: task for task in tasks}
+    states: list[tuple[str, str]] = []
+    unmarked = 0
     for row in rows:
-        state = "marked" if row.unattended else "unmarked — seed [unattended] to dispatch"
-        lines.append(f"  {row.task_id}  {state}")
+        task = None if current is None else current.get(row.task_id)
+        if current is not None and task is None:
+            state = "not in the plan"
+        elif task is not None and task.completed:
+            state = "closed"
+        elif row.unattended:
+            state = "marked"
+        else:
+            state = "unmarked — seed [unattended] to dispatch"
+            unmarked += 1
+        states.append((row.task_id, state))
+    lines = [f"new rows: {len(rows)} filed during the last run ({since}), {unmarked} unmarked"]
+    lines.extend(f"  {task_id}  {state}" for task_id, state in states)
     return lines
+
+
+def format_unattended_candidates(baseline: RunRecord | None) -> list[str]:
+    """The last run's `unattended-candidates:` value, beside `new rows:` (CBN-519).
+
+    Report-only: the rows a worker's filing predicate admitted for `[unattended]`,
+    printed for the operator to consider marking — this seeds nothing. Unlike
+    `format_new_rows` it is silent when the record carries no line: attended runs,
+    and most parked ones, never write one, so "not recorded" would print on most reads, and
+    the record dump under `last run:` already shows the key's absence.
+    """
+    if baseline is None or baseline.unattended_candidates is None:
+        return []
+    since = f"{baseline.task_id}, {iso_z(baseline.closed_at)}"
+    return [f"unattended candidates: {baseline.unattended_candidates} ({since})"]
 
 
 def format_pins(reports: Sequence[pins.PinReport]) -> list[str]:

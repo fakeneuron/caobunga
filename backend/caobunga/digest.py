@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
-from caobunga.invocation import running_verdicts, stale_receipts
+from caobunga.invocation import BaselineStreak, fleet_receipt_read, stale_receipts
 from caobunga.models import (
     ExternalReview,
     InvocationResult,
@@ -18,7 +18,7 @@ from caobunga.models import (
     utc_now,
 )
 from caobunga.retained import report_retained, retained_worktrees, unlanded
-from caobunga.status_render import landed_line, retained_state
+from caobunga.status_render import baseline_streak_text, landed_line, retained_state
 from caobunga.store import Store
 
 
@@ -32,11 +32,11 @@ def local_day(value: datetime) -> date:
     return value.astimezone().date()
 
 
-def runs_on_day(runs: list[RunRecord], day: date) -> list[RunRecord]:
-    return [run for run in runs if local_day(run.closed_at) == day]
+def runs_in_window(runs: list[RunRecord], first: date, last: date) -> list[RunRecord]:
+    return [run for run in runs if first <= local_day(run.closed_at) <= last]
 
 
-def run_lines(run: RunRecord) -> list[str]:
+def run_lines(run: RunRecord, *, dated: bool = False) -> list[str]:
     """One run's digest bullet, plus what it proposed and what it filed.
 
     The follow-up block is the whole point of surfacing them here (CBN-121): a
@@ -50,13 +50,22 @@ def run_lines(run: RunRecord) -> list[str]:
     Both blocks are omitted whole when empty, so a quiet run's bullet is unchanged.
     Proposals come first: they read as the reasoning, the rows as its result.
 
+    The candidates line (CBN-520) follows the rows: the worker's own report of which
+    rows its filing predicate admitted for `[unattended]`, the value `status` prints
+    (CBN-519). Report-only; omitted when the record carries none.
+
     The Hermes line closes the bullet (CBN-148): what the worker said and wrote
     come first, the reviewer's judgment of it last. Same omit-when-absent rule.
     Only records from before CBN-258 carry it; the loop no longer writes it.
 
     The task-id line itself, and the why of each tag on it, is `run_bullet`.
+    `dated` (a multi-day `--days` window, CBN-492) prefixes the run's local day
+    there rather than in `run_bullet`, which the epic rollup shares.
     """
-    lines = [run_bullet(run)]
+    bullet = run_bullet(run)
+    if dated:
+        bullet = f"- {local_day(run.closed_at).isoformat()} {bullet.removeprefix('- ')}"
+    lines = [bullet]
     if run.follow_ups:
         lines.append(f"  - **follow-ups proposed ({len(run.follow_ups)}):**")
         lines.extend(f"    - {line}" for line in run.follow_ups)
@@ -64,6 +73,8 @@ def run_lines(run: RunRecord) -> list[str]:
         unmarked = sum(1 for row in run.new_rows if not row.unattended)
         lines.append(f"  - **new rows ({len(run.new_rows)}, {unmarked} unmarked):**")
         lines.extend(f"    - {_row_line(row)}" for row in run.new_rows)
+    if run.unattended_candidates:
+        lines.append(f"  - **unattended candidates:** {run.unattended_candidates}")
     if run.hermes_verdict:
         lines.append(f"  - **hermes:** {run.hermes_verdict}")
     return lines
@@ -161,32 +172,62 @@ def _retained_line(project: RegistryRecord, entry: RetainedWorktree) -> str:
     )
 
 
-def format_digest(store: Store, *, now: datetime | None = None) -> str:
-    """Markdown fleet rollup for the local calendar day of `now`, plus stale receipts
-    and retained worktrees."""
+def baseline_streak_line(streak: BaselineStreak) -> str:
+    """A project's run of baseline refusals as a digest bullet (CBN-472).
+
+    Not day-bucketed, like a stale receipt: a refusal writes no run record, so
+    without this a repo the gate keeps refusing folds into `No runs:` every day.
+    """
+    return f"- **{baseline_streak_text(streak)}**"
+
+
+def format_digest(store: Store, *, now: datetime | None = None, days: int = 1) -> str:
+    """Markdown fleet rollup for the `days` local calendar days ending on `now`'s,
+    plus stale receipts, retained worktrees, and baseline-red streaks.
+
+    A project with neither a run in the window nor a live bullet folds into one
+    trailing `No runs: …` line (CBN-492): fleet runs land in bursts days apart,
+    and a heading per quiet project buried the few that said anything.
+    """
     moment = now if now is not None else utc_now()
     day = local_day(moment)
-    lines = [f"# Fleet digest — {day.isoformat()}", ""]
+    first = day - timedelta(days=days - 1)
+    span = day.isoformat() if days == 1 else f"{first.isoformat()} … {day.isoformat()}"
+    lines = [f"# Fleet digest — {span}", ""]
     projects = store.list_projects()
     if not projects:
         lines.append("(no registered projects)")
         return "\n".join(lines).rstrip() + "\n"
-    # One scan for the fleet, not one per project (CBN-421's reason).
+    # One scan for the fleet, not one per project (CBN-421's reason), and one walk
+    # for both receipt reads (CBN-475).
+    read = fleet_receipt_read(store, [project.id for project in projects])
     by_project: dict[str, list[tuple[InvocationResult, bool | None]]] = {}
-    for receipt, alive in running_verdicts(store, None):
+    for receipt, alive in read.verdicts:
         by_project.setdefault(receipt.project, []).append((receipt, alive))
+    streaks = read.streaks
+    quiet: list[str] = []
     for project in projects:
+        runs = store.list_runs(project.id)
+        window_runs = runs_in_window(runs, first, day)
+        stale = stale_receipts(project, by_project.get(project.id, []))
+        live = [stale_receipt_line(item) for item in stale]
+        live.extend(retained_lines(project, runs))
+        if project.id in streaks:
+            live.append(baseline_streak_line(streaks[project.id]))
+        if not window_runs and not live:
+            quiet.append(project.id)
+            continue
         lines.append(f"## {project.id}")
         lines.append("")
-        runs = store.list_runs(project.id)
-        day_runs = runs_on_day(runs, day)
-        if not day_runs:
+        if not window_runs:
             lines.append("(no runs)")
-        else:
-            for run in day_runs:
-                lines.extend(run_lines(run))
-        stale = stale_receipts(project, by_project.get(project.id, []))
-        lines.extend(stale_receipt_line(item) for item in stale)
-        lines.extend(retained_lines(project, runs))
+        for run in window_runs:
+            lines.extend(run_lines(run, dated=days > 1))
+        lines.extend(live)
         lines.append("")
+    if quiet:
+        if len(quiet) < len(projects):
+            # A rule so a markdown renderer does not read the line as the last project's (CBN-505).
+            lines.extend(["---", ""])
+        lines.append(f"No runs: {', '.join(quiet)}")
     return "\n".join(lines).rstrip() + "\n"

@@ -2,6 +2,75 @@
 
 Each section lists the tasks closed since the previous release, by task ID and short name.
 
+## 0.4.0 — 2026-12-06
+
+- CBN-526 minimatch-cache-bypass
+- CBN-525 setup-uv-pin-commit
+- CBN-524 worker-nested-dispatch-guard
+- CBN-523 arch-health-sha-pin
+- CBN-522 frontend-security-bumps
+- CBN-521 ci export scan brand casing
+- CBN-520 digest-candidates
+- CBN-519 candidates-line-read
+- CBN-518 brand-casing-visitor-paths
+- CBN-517 contract-streak-unsettled
+- CBN-513 isolated-provider-preflight
+- CBN-515 suite-log-unsaved-echo
+- CBN-514 streak-skip-unsettled
+- CBN-516 stop-reason-literal
+- CBN-512 baseline-remeasure-followups
+- CBN-510 mid-drain-baseline-refusal
+- CBN-511 readme-baseline-drift
+- CBN-508 fleet-sigint-forward
+- CBN-507 inplace-suite-head-drift
+- CBN-509 stale-echo-dirt-sample
+- CBN-506 flaitron-v860-pin-review
+- CBN-503 dependabot-clause-trim
+- CBN-505 digest-no-runs-heading
+- CBN-498 contract-history-move
+- CBN-504 second-sigint-exit-130
+- CBN-502 interrupt-record-dump
+- CBN-501 fleet-interrupt-meaning
+- CBN-499 flaitron-citation-repoint
+- CBN-494 agents-md-history-trim
+- CBN-EPIC-493 retirement-residue
+- CBN-EPIC-493.2 card-error-rename
+- CBN-EPIC-493.3 test-arg-fence
+- CBN-EPIC-493.N retirement-residue audit
+- CBN-500 interrupt-exit-code
+- CBN-497 contract-accuracy
+- CBN-496 claude-md-section-list
+- CBN-495 command-shim-drop
+- CBN-492 digest-quiet-days
+- CBN-491 status-stale-park
+- CBN-490 log-thinking-noise
+- CBN-489 fleet-clean-line
+- CBN-488 minimatch-dev-dos
+- CBN-487 export-scan-fleet-wording
+- CBN-484 ci-coverage-last-green
+- CBN-486 contract-unparsed-claims
+- CBN-485 flaitron-v850-pin-review
+- CBN-483 coverage-scope-explicit
+- CBN-482 new-rows-stale-ids
+- CBN-481 seed-block-obvious-only
+- CORE-001 grok-block-adoption
+- CBN-480 fleet-output-ux
+- CBN-479 scrub-record-deposits
+- CBN-478 agents-deposit-notes
+- CBN-477 suite-log-failure-detail
+- CBN-476 micro-na-fold-guards
+- CBN-475 receipt-walk-share
+- CBN-474 pyright-isolated-dispatch
+- CBN-473 flaitron-v8.3.0-pin-move
+- CBN-472 baseline-red-streak
+- CBN-471 baseline-recovery-timeout
+- CBN-470 baseline-progress
+- CBN-469 usage-limit-partial-recovery
+- CBN-468 fleet-exit3-receipt
+- CBN-467 drift-headline-overclaims
+- CBN-466 isolate-drain-trial
+- CBN-465 invocation-echo-stop-label
+
 ## 0.3.0 — 2026-11-02
 
 - CBN-460 contract-budget-headroom

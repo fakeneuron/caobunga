@@ -19,6 +19,7 @@ from caobunga.flaitron import (
     external_review_box,
     extract_follow_ups,
     extract_summary,
+    extract_unattended_candidates,
     is_descoped,
     parse_plan,
     read_project,
@@ -67,6 +68,9 @@ class CloseSnapshot(BaseModel):
     # when nothing appeared, or when the caller passed no launch baseline to
     # diff against — an absent baseline is "not measured", not "nothing new".
     new_rows: list[NewRow] | None = None
+    # The note's Final Summary `unattended-candidates:` value, verbatim (CBN-519).
+    # Report-only: nothing seeds or marks on it. `None` when the note wrote none.
+    unattended_candidates: str | None = None
     # Where this run's worker stdout/stderr was teed (CBN-162), when the adapter
     # wrote one. A path, never contents — the deny-list forbids the transcript
     # itself, not an operator's pointer to it. `None` when no log was written
@@ -101,6 +105,7 @@ def parked_snapshot(
     commit_sha: str | None = None,
     rows: list[NewRow] | None = None,
     follow_ups: list[str] | None = None,
+    unattended_candidates: str | None = None,
     foreign_commits: list[ForeignCommit] | None = None,
     filed_commits: list[ForeignCommit] | None = None,
 ) -> CloseSnapshot:
@@ -128,6 +133,7 @@ def parked_snapshot(
         park_prose=prose,
         new_rows=rows,
         follow_ups=follow_ups,
+        unattended_candidates=unattended_candidates,
         foreign_commits=foreign_commits,
         filed_commits=filed_commits,
     )
@@ -346,6 +352,7 @@ def inspect_close(
             next_task=next_task,
             follow_ups=extract_follow_ups(text),
             new_rows=rows,
+            unattended_candidates=extract_unattended_candidates(text),
             foreign_commits=foreign,
             filed_commits=filed,
             external_review=review,
@@ -384,6 +391,9 @@ def _parked_close(
     foreign, filed = (
         split_window_commits(root, start_sha, head, rows, exclude=sha) if head else (None, None)
     )
+    # Read on every posture, unlike `follow_ups`: it reports what a filing said,
+    # and a note the run cannot read degrades to `None` (CBN-519).
+    text = read_text_or_none(root / note.path)
     return parked_snapshot(
         note,
         lede="tasknote parked (status: blocked)",
@@ -391,6 +401,7 @@ def _parked_close(
         commit_sha=sha,
         rows=rows,
         follow_ups=read_parked_follow_ups(root, note) if drain else None,
+        unattended_candidates=None if text is None else extract_unattended_candidates(text),
         foreign_commits=foreign,
         filed_commits=filed,
     )

@@ -38,11 +38,11 @@ class Pick(BaseModel):
     why: str
 
 
-# Default preference when leftover gives no signal: codex > claude > grok. Distinct from
+# Default preference when leftover gives no signal: claude > codex > grok. Distinct from
 # `V1_PROVIDERS`, which is the roster order the CONTRACT tables are keyed to.
 PICK_ORDER: tuple[WorkerProvider, ...] = (
-    WorkerProvider.CODEX,
     WorkerProvider.CLAUDE,
+    WorkerProvider.CODEX,
     WorkerProvider.GROK,
     WorkerProvider.CURSOR,
     WorkerProvider.OPENCODE,

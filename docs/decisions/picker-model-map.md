@@ -210,3 +210,19 @@ Today leftover dumps are all `unknown`, so ranking collapses to the order tiebre
 Context relocated from CONTRACT; current rules remain there. Unlinked section references and positional wording refer to the original CONTRACT context.
 
 Effort follows flaitron's v7.4.0 tier/platform map (2026-10-20): Claude light/medium/heavy is `sonnet@high` / `opus@medium` / `opus@high` (CBN-331); Grok is `medium` / `high` / `xhigh` (CBN-416). Codex runs flat `gpt-6.1-sol` (CBN-454) at the map's Sol effort: `medium` / `medium` / `high` (CBN-416). Cursor and OpenCode have no effort row and return `None`; Cursor's medium/heavy model ids encode `high` / `xhigh`, matching Grok's medium and heavy (CBN-333). Cells are within vendor ladders (verified 2026-08-26); values reach argv through `Recipe.effort_argv`. Background: [decisions/picker-model-map.md](picker-model-map.md) §"Task-class → model map — v7.4.0 effort retarget (CBN-416)".
+
+## Task-class → model map — inventory and effort notes (CBN-498)
+
+Context relocated from CONTRACT; current rules remain there. Unlinked section references and positional wording refer to the original CONTRACT context.
+
+- **`xheavy` → heavy.** A fourth class is not wanted (§"Task-class → model map — xheavy folds to heavy, and the fourth-class deferral is withdrawn (CBN-112, CBN-114)").
+- **Pin refresh history** is in the notes in this file. The flat Codex `gpt-6.1-sol` pin rests on one probe accepted 2026-11-01 (CBN-454).
+- **Claude rows.** Claude's coding floor is `sonnet`; medium/heavy both take `opus`, differing by effort.
+- **Effort map, as prose.** Effort follows flaitron’s v7.4.0 tier/platform map (2026-10-20, CBN-331/416). Claude light/medium/heavy is `sonnet@high` / `opus@medium` / `opus@high`; Grok is `medium` / `high` / `xhigh`; flat Codex `gpt-6.1-sol` uses `medium` / `medium` / `high` (CBN-454). The CONTRACT tables are the record; this restatement was dropped from CONTRACT because it duplicated them.
+
+## Compatibility — bump and stray-card rationale (CBN-498)
+
+Context relocated from CONTRACT; current rules remain there. Unlinked section references and positional wording refer to the original CONTRACT context.
+
+- **v1 → v2.** `suite` is the same conditionally-required class as `commit_sha`, and the first field a dispatch decision reads, so it is the first bump.
+- **Stray `caobunga-status.md`.** It is not Caobunga's to clean because the card is caller-side, not a sanctioned producer write (§"Fleet boundary").

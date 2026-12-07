@@ -10,6 +10,7 @@ import pytest
 from conftest import (
     CLOSED_PLAN,
     OPEN_PLAN,
+    TWO_CLOSED,
     FakeWorker,
     _amend,
     _BusyWorker,
@@ -19,11 +20,13 @@ from conftest import (
     _git,
     _git_repo,
     _green_suite,
+    _not_green_suite,
     _note,
     _register,
     _run,
     _usage,
 )
+from test_loop import _park_committed, _plan_with_012_closed
 
 from caobunga import finish
 from caobunga.close import CloseSnapshot
@@ -359,6 +362,27 @@ def test_run_record_carries_the_rows_the_worker_filed(tmp_path: Path, caobunga_h
     assert persisted.new_rows == [NewRow(task_id="CBN-014", unattended=False)]
 
 
+def test_run_record_carries_the_notes_unattended_candidates(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-519: the archived note's candidates line reaches the persisted record."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+    fake = FakeWorker()
+
+    def close(_message: str) -> None:
+        _close_worker(repo, follow_ups="**Final Summary:**\n\nunattended-candidates: CBN-014\n\n")
+
+    with _closing_client(fake, close) as worker:
+        result = _run("app", store=store, worker=worker, poll_interval=0, timeout=2)
+    assert result is not None
+    assert result.unattended_candidates == "CBN-014"
+    persisted = store.last_run("app")
+    assert persisted is not None
+    assert persisted.unattended_candidates == "CBN-014"
+
+
 def test_run_record_omits_new_rows_when_the_worker_filed_none(
     tmp_path: Path, caobunga_home: Path
 ) -> None:
@@ -433,10 +457,14 @@ def test_suite_log_failure_does_not_abort_a_closed_run(
 
     monkeypatch.setattr(store, "save_suite", no_space)
     fake = FakeWorker()
+    lines: list[str] = []
     with _closing_client(fake, lambda _m: _close_worker(repo)) as worker:
-        result = _run("app", store=store, worker=worker, poll_interval=0, timeout=2)
+        result = _run(
+            "app", store=store, worker=worker, poll_interval=0, timeout=2, echo=lines.append
+        )
     assert result is not None
     assert result.outcome is Outcome.CLOSED
+    assert "suite: log not saved: disk full" in lines
     persisted = store.last_run("app")
     assert persisted is not None
     assert persisted.outcome is Outcome.CLOSED
@@ -528,6 +556,320 @@ def test_post_suite_amend_follows_the_close(tmp_path: Path, caobunga_home: Path)
     result, repo = _post_suite_run(tmp_path, caobunga_home, _amend)
     assert result.commit_sha == git_head(repo)
     assert result.foreign_commits is None
+
+
+def _stack(repo: Path) -> None:
+    """A commit stacked on the close during its suite, as a fleet repo's rotation does."""
+    (repo / ".flaitron" / "PLAN-ARCHIVE.md").write_text("rotated\n", encoding="utf-8")
+    _commit(repo, "chore: rotate Completed")
+
+
+@pytest.mark.parametrize(
+    ("during_suite", "rebaselines"), [(None, False), (_stack, True), (_amend, True)]
+)
+def test_in_place_drain_green_sha_follows_the_measured_head(
+    tmp_path: Path,
+    caobunga_home: Path,
+    during_suite: Callable[[Path], None] | None,
+    *,
+    rebaselines: bool,
+) -> None:
+    """CBN-507: an in-place close's green suite stands for the next dispatch's start
+    only when the worker left `HEAD` where the suite read it. A commit stacked or
+    amended during that suite (CBN-356) makes the next dispatch re-run the baseline."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, tier=ExecutionTier.PROCEED_ON_GREEN)
+    fake = FakeWorker()
+    lines: list[str] = []
+    measured: list[int] = []
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        measured.append(len(fake.launches))
+        if during_suite is not None and measured == [0, 1]:  # CBN-011's post-close suite
+            during_suite(repo)
+        return _green_suite(root, st)
+
+    closes = iter(
+        [
+            lambda: _close_worker(repo, "CBN-011", CLOSED_PLAN),
+            lambda: _close_worker(repo, "CBN-012", TWO_CLOSED),
+        ]
+    )
+    with _closing_client(fake, lambda _msg: next(closes)()) as worker:
+        _run(
+            "app",
+            store=store,
+            worker=worker,
+            poll_interval=0,
+            timeout=2,
+            echo=lines.append,
+            run_suite=runner,
+        )
+    assert [run.task_id for run in store.list_runs("app")] == ["CBN-011", "CBN-012"]
+    moved = [line for line in lines if line.startswith("baseline: HEAD moved to ")]
+    if rebaselines:
+        assert measured == [0, 1, 1, 2]
+        assert len(moved) == 1
+    else:
+        assert measured == [0, 1, 2]
+        assert moved == []
+
+
+def test_in_place_drain_rebaselines_past_a_committed_park(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-507: a park's commit moves `HEAD` off the last green suite, so the drain
+    that continues past it (CBN-443) re-runs the baseline before the next launch."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, tier=ExecutionTier.PROCEED_ON_GREEN)
+    fake = FakeWorker()
+    lines: list[str] = []
+    measured: list[int] = []
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        measured.append(len(fake.launches))
+        return _green_suite(root, st)
+
+    sends = iter(
+        [
+            _park_committed(repo),
+            lambda _m: _close_worker(repo, "CBN-012", _plan_with_012_closed()),
+        ]
+    )
+    with _closing_client(fake, lambda message: next(sends)(message)) as worker:
+        _run(
+            "app",
+            store=store,
+            worker=worker,
+            poll_interval=0,
+            timeout=2,
+            echo=lines.append,
+            run_suite=runner,
+        )
+    runs = store.list_runs("app")
+    assert [(run.task_id, run.outcome) for run in runs] == [
+        ("CBN-011", Outcome.BLOCKED),
+        ("CBN-012", Outcome.CLOSED),
+    ]
+    # Baseline, no suite on the park, re-baseline, then CBN-012's post-close suite.
+    assert measured == [0, 1, 2]
+    assert len([line for line in lines if line.startswith("baseline: HEAD moved to ")]) == 1
+
+
+def test_mid_drain_red_baseline_names_the_previous_record(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-510: a re-baseline that comes back red after a recorded run is not a
+    first-dispatch refusal. A worker did run, and its stacked commit may be the
+    red, so the message names that record's commit and blames no one."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, tier=ExecutionTier.PROCEED_ON_GREEN)
+    fake = FakeWorker()
+    red = _not_green_suite("red", baseline_green=False)
+    calls = 0
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # CBN-011's post-close suite
+            _stack(repo)
+        return red(root, st) if calls == 3 else _green_suite(root, st)
+
+    close = _closing_client(fake, lambda _msg: _close_worker(repo, "CBN-011", CLOSED_PLAN))
+    with close as worker, pytest.raises(UserError) as caught:
+        _run("app", store=store, worker=worker, poll_interval=0, timeout=2, run_suite=runner)
+    (first,) = store.list_runs("app")
+    assert first.commit_sha is not None
+    message = str(caught.value)
+    assert (
+        "app: invocation finished — no further worker ran after CBN-011 "
+        f"(commit {first.commit_sha[:12]}). The suite baseline is red on the clean tree "
+        "before the next launch (test exit 1); not dispatching CBN-012. HEAD moved off "
+        "the last green suite, so the failure is in a commit made since — fix it to "
+        "green, then re-run. suite log: "
+    ) in message
+    assert "no worker ran" not in message
+    assert "did not cause" not in message
+    assert len(fake.launches) == 1
+
+
+@pytest.mark.parametrize("red_remeasure", [False, True])
+def test_in_place_head_moved_during_the_baseline_is_re_measured(
+    tmp_path: Path, caobunga_home: Path, *, red_remeasure: bool
+) -> None:
+    """CBN-510: a commit landing while the in-place baseline runs is measured too,
+    before any launch; a red re-measure is still the first-dispatch refusal."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+    fake = FakeWorker()
+    red = _not_green_suite("red", baseline_green=False)
+    lines: list[str] = []
+    measured: list[tuple[int, str | None]] = []
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        measured.append((len(fake.launches), git_head(repo)))
+        if len(measured) == 1:
+            _stack(repo)  # an operator commit during the first baseline
+        if red_remeasure and len(measured) == 2:
+            return red(root, st)
+        return _green_suite(root, st)
+
+    def run() -> RunRecord | None:
+        with _closing_client(fake, lambda _msg: _close_worker(repo)) as worker:
+            return _run(
+                "app",
+                store=store,
+                worker=worker,
+                poll_interval=0,
+                timeout=2,
+                echo=lines.append,
+                run_suite=runner,
+            )
+
+    moved = "baseline: HEAD moved to {} during the baseline; re-reading the PLAN and re-measuring"
+    if red_remeasure:
+        with pytest.raises(UserError) as caught:
+            run()
+        assert "invocation finished — no worker ran" in str(caught.value)
+        assert not fake.launches
+        assert [launches for launches, _head in measured] == [0, 0]
+    else:
+        result = run()
+        assert result is not None
+        assert result.outcome is Outcome.CLOSED
+        # Baseline, its re-measure on the moved HEAD, then the post-close suite.
+        assert [launches for launches, _head in measured] == [0, 0, 1]
+    assert measured[0][1] != measured[1][1]
+    assert lines.count(moved.format((measured[1][1] or "")[:12])) == 1
+
+
+def test_head_moved_during_the_baseline_re_picks_from_the_new_plan(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-512: a commit landing during the baseline that closes the picked row
+    re-reads the PLAN, so the worker launches on the row that is next now."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+    fake = FakeWorker()
+    lines: list[str] = []
+    calls = 0
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        nonlocal calls
+        calls += 1
+        if calls == 1:  # the operator closes CBN-011 by hand during the baseline
+            _close_worker(repo, "CBN-011", CLOSED_PLAN)  # commits
+        return _green_suite(root, st)
+
+    with _closing_client(fake, lambda _msg: _close_worker(repo, "CBN-012", TWO_CLOSED)) as worker:
+        result = _run(
+            "app",
+            store=store,
+            worker=worker,
+            poll_interval=0,
+            timeout=2,
+            echo=lines.append,
+            run_suite=runner,
+        )
+    assert result is not None
+    assert [run.task_id for run in store.list_runs("app")] == ["CBN-012"]
+    assert len(fake.launches) == 1
+    # Baseline, the re-pick's baseline on the moved HEAD, then CBN-012's post-close suite.
+    assert calls == 3
+    assert sum("re-reading the PLAN and re-measuring" in line for line in lines) == 1
+    assert not any("since its last green suite" in line for line in lines)
+
+
+def test_first_dispatch_re_pick_keeps_the_first_reads_pins(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-512: a commit during the first baseline that marks a new row does not
+    authorize it; the re-pick onto it refuses `unpinned` before any launch."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+    fake = FakeWorker()
+    calls = 0
+    armed = TWO_CLOSED.replace(
+        "## High\n\n(none)",
+        "## High\n\n- [ ] **CBN-013** [medium] [unattended] | armed — armed by the suite.",
+    )
+    assert armed != TWO_CLOSED
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            (repo / ".flaitron" / "PLAN.md").write_text(armed, encoding="utf-8")
+            _commit(repo, "chore: a suite verb that edits the PLAN")
+        return _green_suite(root, st)
+
+    close = _closing_client(fake, lambda _msg: _close_worker(repo, "CBN-013", TWO_CLOSED))
+    with close as worker, pytest.raises(UserError) as caught:
+        _run("app", store=store, worker=worker, poll_interval=0, timeout=2, run_suite=runner)
+    assert "no worker ran" in str(caught.value)
+    assert "CBN-013 not dispatchable on the drain's first read" in str(caught.value)
+    assert not fake.launches
+    assert calls == 1
+
+
+@pytest.mark.parametrize("mid_drain", [False, True])
+def test_baseline_that_never_settles_refuses_at_the_cap(
+    tmp_path: Path, caobunga_home: Path, *, mid_drain: bool
+) -> None:
+    """CBN-512: a suite that commits on every run keeps moving HEAD; after three
+    re-measures the dispatch refuses instead of holding the run lock forever."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    tier = ExecutionTier.PROCEED_ON_GREEN if mid_drain else ExecutionTier.GATED
+    _register(store, repo, tier=tier)
+    fake = FakeWorker()
+    lines: list[str] = []
+    calls = 0
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        nonlocal calls
+        calls += 1
+        # Mid-drain the first baseline and CBN-011's post-close suite stay still,
+        # except the post-close suite's stacked commit that forces a re-baseline.
+        if not mid_drain or calls >= 2:
+            (repo / ".flaitron" / "PLAN-ARCHIVE.md").write_text(f"{calls}\n", encoding="utf-8")
+            _commit(repo, f"chore: suite commit {calls}")
+        return _green_suite(root, st)
+
+    close = _closing_client(fake, lambda _msg: _close_worker(repo, "CBN-011", CLOSED_PLAN))
+    with close as worker, pytest.raises(UserError) as caught:
+        _run(
+            "app",
+            store=store,
+            worker=worker,
+            poll_interval=0,
+            timeout=2,
+            echo=lines.append,
+            run_suite=runner,
+        )
+    message = str(caught.value)
+    head = git_head(repo)
+    assert head is not None
+    assert f"HEAD moved during 4 baselines in a row (now {head[:12]})" in message
+    assert sum("re-reading the PLAN and re-measuring" in line for line in lines) == 3
+    if mid_drain:
+        (first,) = store.list_runs("app")
+        assert first.commit_sha is not None
+        assert f"no further worker ran after CBN-011 (commit {first.commit_sha[:12]})" in message
+        assert "not dispatching CBN-012" in message
+        assert len(fake.launches) == 1
+        assert calls == 6  # baseline, post-close suite, then four baselines
+    else:
+        assert "app: invocation finished — no worker ran." in message
+        assert "not dispatching CBN-011" in message
+        assert not fake.launches
+        assert calls == 4
 
 
 def test_post_settle_refresh_passes_since_to_the_footprint_split(tmp_path: Path) -> None:
@@ -640,7 +982,7 @@ def test_a_queued_suite_echoes_the_wait_live(
         st: Store,
         *,
         on_wait: Callable[[], None] | None = None,
-        on_verb: Callable[[str], None] | None = None,  # noqa: ARG001
+        on_verb: Callable[[str], None] | None = None,
     ) -> SuiteRun:
         assert on_wait is not None
         on_wait()
@@ -688,7 +1030,7 @@ def test_post_close_heartbeat_spans_settle_and_suite(
         root: Path,
         st: Store,
         *,
-        on_wait: Callable[[], None] | None = None,  # noqa: ARG001
+        on_wait: Callable[[], None] | None = None,
         on_verb: Callable[[str], None] | None = None,
     ) -> SuiteRun:
         if on_verb is not None:

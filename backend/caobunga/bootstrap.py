@@ -37,7 +37,7 @@ from caobunga.errors import UserError
 from caobunga.git import git_porcelain
 from caobunga.models import RegistryRecord
 from caobunga.spawn import as_text, run_detached
-from caobunga.suite_verbs import TAIL_CHARS, RunFn, tail_output
+from caobunga.suite_verbs import RunFn, clip_note, tail_output
 from caobunga.worktree import WorktreeContext
 
 # Ceiling when the record names none: a cold `uv sync` plus `npm install`
@@ -57,6 +57,7 @@ class BootstrapResult:
     duration: float
     output: str
     truncated: bool = False
+    section_kept: bool = False
     timed_out: bool = False
     error: str | None = None
 
@@ -81,9 +82,7 @@ class BootstrapResult:
             f"bootstrap: `{shlex.join(self.argv)}` in {self.cwd}",
             f"result: {self.failure or 'ok'}",
             f"duration: {self.duration:.1f}s",
-            "output"
-            + (f" (last {TAIL_CHARS} chars; head dropped)" if self.truncated else "")
-            + ":",
+            "output" + clip_note(self.truncated, self.section_kept) + ":",
             self.output.rstrip() or "(no output)",
         ]
         return "\n".join(lines)
@@ -110,7 +109,7 @@ def run_bootstrap(
     except OSError as exc:
         error = str(exc)
         output = ""
-    tail, truncated = tail_output(output)
+    tail, truncated, section_kept = tail_output(output)
     return BootstrapResult(
         argv=tuple(argv),
         cwd=cwd,
@@ -118,6 +117,7 @@ def run_bootstrap(
         duration=time.monotonic() - started,
         output=tail,
         truncated=truncated,
+        section_kept=section_kept,
         timed_out=timed_out,
         error=error,
     )

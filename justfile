@@ -91,8 +91,6 @@ lint:
     #!/usr/bin/env bash
     set -euo pipefail
     ran=0; main=0
-    # `&& uv run ruff format --check .` is a deliberate divergence from Fleet HQ's templates/justfile
-    # (CBN-095) — Fleet HQ's layer-refresh skill must decline this file's per-file confirm, not re-copy it.
     if [ -d backend ];  then echo "› backend: ruff";        (cd backend  && uv run ruff check . && uv run ruff format --check .); ran=1; main=1; fi
     if [ -d frontend ]; then echo "› frontend: eslint";     (cd frontend && npm run lint); ran=1; main=1; fi
     if [ -d landing ];  then echo "› landing: astro check"; (cd landing  && npm run check); ran=1; main=1; fi
@@ -234,7 +232,8 @@ public-export OUT="dist/public-export" AUTHOR="fakeneuron <fakeneuron@users.nore
     # which runs the submodule's scaffold (CBN-371), `.cursorrules` (flaitron
     # task instructions; Cursor reads AGENTS.md), and `.ignore` +
     # `.claude/settings.json`, whose only rule fences the submodule dogfood
-    # archive (CBN-374). Reads committed HEAD via `git archive`, so working-tree
+    # archive (CBN-374), and `legal/`, the Fleet HQ casing-check deposit whose header
+    # names a private repo (CBN-521). Reads committed HEAD via `git archive`, so working-tree
     # edits never ship.
     # just parameters are positional: `OUT=/path` binds the whole string to OUT
     # and the export lands in `./OUT=/path`. Refuse before anything is written.
@@ -257,7 +256,7 @@ public-export OUT="dist/public-export" AUTHOR="fakeneuron <fakeneuron@users.nore
     git archive HEAD -- . ':(exclude).flaitron' ':(exclude)docs/history' \
       ':(exclude)docs/decisions/open-source-scrub.md' ':(exclude).gitmodules' \
       ':(exclude).claude/skills/audit' ':(exclude).cursorrules' ':(exclude).ignore' \
-      ':(exclude).claude/settings.json' \
+      ':(exclude).claude/settings.json' ':(exclude)docs/public-export' ':(exclude)legal' \
       | tar -x -C "$out"
     find "$out" -type l | while IFS= read -r link; do
       case "$(readlink "$link")" in *.flaitron|*.flaitron/*) rm "$link" ;; esac
@@ -286,15 +285,21 @@ public-export OUT="dist/public-export" AUTHOR="fakeneuron <fakeneuron@users.nore
     pointer='Planning and task tracking (flaitron) live in the private repo this snapshot is exported from; they are not shipped here.'
     POINTER="$pointer" perl -0pi -e 's/^## Workflow\n.*?(?=^## |\z)/## Workflow\n\n$ENV{POINTER}\n\n/ms; s/\n+\z/\n/' "$agents" "$claude"
     perl -0pi -e 's/ \(Flaitron \+ per-repo sections\)//' "$claude"
-    perl -0pi -e 's/ and `\.flaitron\/PLAN\.md` \(folded from `docs\/history\/SEED-PLAN\.md` on [0-9-]+\)//;
+    perl -0pi -e 's/(`VISION\.md`) and `\.flaitron\/PLAN\.md`/$1/;
       s/ Registered in `\.flaitron\/tasknote\/README\.md`\.//;
       s/ and the cited CBN-tasknote archive//;
       s/^- `\/ft-audit` is forked as a \*\*thin overlay\*\*.*\n(?:[ \t]+\S.*\n)*//m;
-      s/`\.pre-commit-config\.yaml`, `\.cursorrules`, and `\.editorconfig`(.*?)for all four\*\*/`.pre-commit-config.yaml`, and `.editorconfig`$1for all three**/;
       s/The skill and\s+the `\/audit` overlay are the only project-owned entries in `\.claude\/skills\/` —\s+everything else there is a symlink into the flaitron submodule, which is read-only\./The skill is the only entry shipped in `.claude\/skills\/`./' "$agents"
     perl -0pi -e 's/; active work is tracked in \[`\.flaitron\/PLAN\.md`\]\(\.flaitron\/PLAN\.md\)\./; active work is tracked in the private repo this snapshot is exported from./' "$readme"
     # Keyed on the path line, not the header wording, which deposit refreshes reword (NAT-505).
     perl -0pi -e 's/(?:^#.*\n)*^\.flaitron\/core\/\.flaitron\/\n\n?//m' "$cursorignore"
+    # Private Grok block stays in source AGENTS.md. The snapshot takes the
+    # excluded public variant, then fails if a pre-swap long token remains
+    # (CORE-001). The variant path is read from this private checkout.
+    python3 scripts/export_grok_block.py "$agents" "docs/public-export/grok-tasknotes.md" "$out"
+    # The deposited brand-casing block (NAT-677.5) names `.flaitron/` and the `legal/`
+    # checker, neither of which ships, so the snapshot's AGENTS.md drops it.
+    perl -0pi -e 's/\n<!-- brand-casing:start -->.*?<!-- brand-casing:end -->\n//s' "$agents"
     absent '\.flaitron|ft-audit|skills.audit|symlink into|CBN-tasknote|cursorrules' "$agents"
     absent '\.flaitron|ft-task|Handoff|Flaitron \+' "$claude"
     absent '\(\.flaitron/PLAN\.md\)' "$readme"

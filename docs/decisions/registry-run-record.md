@@ -219,3 +219,9 @@ Context relocated from CONTRACT; current rules remain there. Unlinked section re
 Context relocated from CONTRACT; current rules remain there. Unlinked section references and positional wording refer to the original CONTRACT context.
 
 **Narrative, not a decision.** Nothing dispatches, denies, routes, or refuses on this field, and Caobunga never files a follow-up into a PLAN — filing stays the operator's act, the same boundary §"Marker coverage" draws around marker seeding. `null` rather than `[]` when a note proposed none, so `exclude_none` keeps the key off records with nothing to say; the normalizer follows `RegistryRecord.providers` (an empty declaration is undeclared). Optional at `schema_version` 1 per §"Compatibility" — records written before it load unchanged.
+
+## Suite — log-file rationale (CBN-498)
+
+Context relocated from CONTRACT; current rules remain there. Unlinked section references and positional wording refer to the original CONTRACT context.
+
+The record's `suite` field carries the fold and one clipped line per verb, and `suites/…log` carries the rest, because the deny-list forbids raw CLI stdout on every report surface.

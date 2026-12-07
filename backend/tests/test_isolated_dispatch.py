@@ -468,7 +468,10 @@ def test_late_commit_during_the_suite_is_re_measured_then_landed(
 def test_late_commit_re_measure_runs_under_the_heartbeat(
     tmp_path: Path, caobunga_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CBN-456: the re-measure gets the close wait's start and a `suite` stage."""
+    """CBN-456: the re-measure gets the close wait's start and a `suite` stage.
+
+    CBN-470 adds the pre-dispatch baseline heartbeat ahead of it.
+    """
     repo = _git_repo(tmp_path, OPEN_PLAN)
     store = Store(caobunga_home)
     _register(store, repo)
@@ -495,9 +498,12 @@ def test_late_commit_re_measure_runs_under_the_heartbeat(
     with _closing_client(fake, lambda _m: _close_worker(_cwd(fake))) as worker:
         receipt = _invoke(store, worker, run_suite=suite)
     assert receipt.successful
-    (started,) = starts
-    assert isinstance(started, float)
-    assert stages == ["suite"]
+    assert len(starts) == 2
+    assert all(isinstance(item, float) for item in starts)
+    # The baseline heartbeat starts first (CBN-470); the re-measure still follows.
+    assert starts[0] is not None and starts[1] is not None
+    assert starts[0] <= starts[1]
+    assert stages == ["baseline", "suite"]
 
 
 def test_late_commit_re_measured_red_is_not_landed(tmp_path: Path, caobunga_home: Path) -> None:
@@ -834,6 +840,47 @@ def test_readiness_a_detached_main_refuses_before_any_worktree(
     assert fake.launches == []
     assert not _wt(repo).exists()
     assert _branches(repo) == []
+
+
+@pytest.mark.parametrize(
+    ("pins", "code"),
+    [({"providers": ["codex"]}, 5), ({"provider": "bogus"}, 2)],
+    ids=["unavailable", "config"],
+)
+def test_readiness_no_pickable_provider_refuses_before_any_worktree(
+    tmp_path: Path, caobunga_home: Path, pins: dict[str, object], code: int
+) -> None:
+    """CBN-513: a pick refusal leaves no `wt-<ID>` behind to deny the row next run."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    store.register(
+        RegistryRecord(
+            id="app",
+            path=str(repo.resolve()),
+            tier=ExecutionTier.GATED,
+            registered_at=utc_now(),
+            isolate=True,
+            **pins,  # type: ignore[arg-type]
+        )
+    )
+    roots: list[Path] = []
+    fake = FakeWorker()
+    receipt = loop.execute_invocation(
+        "app",
+        store=store,
+        worker=fake,  # type: ignore[arg-type]
+        poll_interval=0,
+        timeout=2,
+        usage=_usage("claude_code"),
+        run_suite=_recording_suite(roots),
+    )
+    assert receipt.stop_reason == "provider"
+    assert receipt.legacy_exit_code == code
+    assert fake.launches == []
+    assert roots == []
+    assert not _wt(repo).exists()
+    assert _branches(repo) == []
+    assert not receipt.worktrees
 
 
 @pytest.mark.usefixtures("allow_file_submodules")

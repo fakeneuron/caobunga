@@ -71,6 +71,23 @@ TIMEOUTS: dict[str, float] = {
 # The reader wants the *end* of the output — pytest's failure summary and
 # `ruff`'s findings both trail — so a chatty suite is cut from the front.
 TAIL_CHARS = 12_000
+# …except a test runner's failure section, which prints *before* a trailing
+# coverage table and durations list. A 2026-11-06 baseline on a fleet repo lost
+# pytest's whole FAILURES block to `pytest-cov` output that way (CBN-477), so
+# when the cut would drop one of these banners, the section's start is kept
+# (up to `FAILURE_CHARS`) and the tail gets the rest of the same budget.
+_SGR = r"(?:\x1b\[[0-9;]*m)*"  # colour codes a `--color=yes` / FORCE_COLOR run wraps banners in
+FAILURE_BANNERS = re.compile(
+    rf"^{_SGR}(?:"
+    r"=+ (?P<pytest>FAILURES|ERRORS) =+"  # pytest
+    r"|[ \t]*⎯+ (?:Failed (?P<vitest>Tests|Suites) \d+|Unhandled Errors?) ⎯+"  # vitest
+    rf"){_SGR}\r?$",
+    re.MULTILINE,
+)
+FAILURE_CHARS = 6_000
+# A banner closer to the cut than this keeps too little to be worth the mark.
+MIN_SECTION_CHARS = 500
+DROP_MARK = "\n[… {} chars dropped …]\n"
 JUSTFILE_NAMES = ("justfile", "Justfile", ".justfile")
 # The one refusal that is the machine's, not the repo's: the pre-launch
 # baseline exits 5 on it rather than skipping the repo (CBN-420).
@@ -110,6 +127,7 @@ class SuiteResult:
     duration: float
     output: str
     truncated: bool = False
+    section_kept: bool = False
     timed_out: bool = False
     refused: str | None = None
     tree_before: tuple[str, ...] = ()
@@ -148,9 +166,7 @@ class SuiteResult:
             )
         else:
             lines.append("tree: unchanged (git status --porcelain -uall)")
-        lines.append(
-            "output" + (f" (last {TAIL_CHARS} chars; head dropped)" if self.truncated else "") + ":"
-        )
+        lines.append("output" + clip_note(self.truncated, self.section_kept) + ":")
         lines.append(self.output.rstrip() or "(no output)")
         return "\n".join(lines)
 
@@ -190,7 +206,7 @@ def run_verb(
             output = as_text(exc.output) + as_text(exc.stderr)
         duration = time.monotonic() - started
         after, unknown_after = _porcelain(repo)
-    tail, truncated = tail_output(output)
+    tail, truncated, section_kept = tail_output(output)
     refused = _missing_recipe(argv[-1], exit_code, output)
     return SuiteResult(
         verb,
@@ -200,6 +216,7 @@ def run_verb(
         duration,
         tail,
         truncated=truncated,
+        section_kept=section_kept,
         timed_out=timed_out,
         refused=refused,
         tree_before=before,
@@ -298,11 +315,41 @@ def _porcelain(repo: Path) -> tuple[tuple[str, ...], bool]:
     return tuple(lines), False
 
 
-def tail_output(output: str) -> tuple[str, bool]:
-    """The last `TAIL_CHARS` of `output`, and whether the head was dropped.
+def tail_output(output: str) -> tuple[str, bool, bool]:
+    """`output` clipped to `TAIL_CHARS`: `(text, truncated, section_kept)`.
 
-    Shared with `bootstrap.run_bootstrap`, so its log clips the same way.
+    Plain clip: the last `TAIL_CHARS`. When the dropped head holds a
+    `FAILURE_BANNERS` line at least `MIN_SECTION_CHARS` before the cut, the
+    text is that section's first `FAILURE_CHARS`, a `DROP_MARK` line, and a
+    shorter tail — still at most `TAIL_CHARS` in all. A pytest `FAILURES` /
+    vitest `Failed Tests` banner wins over an earlier `ERRORS` / `Failed
+    Suites` one, so a large errors block cannot spend the share the assertion
+    detail needs. Shared with `bootstrap.run_bootstrap`, so its log clips the
+    same way.
     """
     if len(output) <= TAIL_CHARS:
-        return output, False
-    return output[-TAIL_CHARS:], True
+        return output, False, False
+    cut = len(output) - TAIL_CHARS
+    banners = [
+        m for m in FAILURE_BANNERS.finditer(output, 0, cut) if m.start() + MIN_SECTION_CHARS <= cut
+    ]
+    if not banners:
+        return output[cut:], True, False
+    banner = next(
+        (m for m in banners if m["pytest"] == "FAILURES" or m["vitest"] == "Tests"), banners[0]
+    )
+    start = banner.start()
+    section = output[start : min(start + FAILURE_CHARS, cut)]
+    after = len(output) - start - len(section)
+    # Size the tail against the widest mark; the real count is never wider.
+    keep = TAIL_CHARS - len(section) - len(DROP_MARK.format(after))
+    return section + DROP_MARK.format(after - keep) + output[-keep:], True, True
+
+
+def clip_note(truncated: bool, section_kept: bool) -> str:
+    """The `output` label suffix both renders print: which clip `tail_output` applied."""
+    if not truncated:
+        return ""
+    if section_kept:
+        return f" (failure section + tail, {TAIL_CHARS} chars; dropped spans marked)"
+    return f" (last {TAIL_CHARS} chars; head dropped)"

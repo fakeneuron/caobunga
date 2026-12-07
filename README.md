@@ -1,11 +1,12 @@
 # Caobunga
 
-Multi-project Flaitron orchestrator. Registers approved repos, routes each task to a coding CLI by best-effort leftover usage (today degrades to installed order — no CLI exposes a safe non-interactive usage dump), runs it in a fresh worker session, and reports what committed.
+Multi-project flaitron orchestrator. Registers approved repos, routes each task to a coding CLI by best-effort leftover usage (today degrades to installed order — no CLI exposes a safe non-interactive usage dump), runs it in a fresh worker session, and reports what committed.
 
 A `caobunga run <slug>` attempt also prints an invocation receipt path and recovery
 steps. Receipts include refusals before launch and failed verification after a
 committed close. Direct-run exit codes stay compatible, except that a missing
-provider or unreadable `git` now exits 5, not 2 (CBN-EPIC-313.5); fleet integrations should
+provider or unreadable `git` now exits 5, not 2 (CBN-EPIC-313.5), and an interrupted run
+exits 130, not Click's 1 (CBN-500); fleet integrations should
 use `loop.execute_invocation(...).successful`, since a red suite after closure can
 still exit zero. A receipt a killed run left at `running` becomes `abandoned` on
 that slug's next launching run, which reports what landed and what is left.
@@ -15,25 +16,25 @@ that slug's next launching run, which reports what landed and what is left.
 
 Caobunga is a personal orchestrator for one operator's repos, published as-is under the [MIT license](LICENSE). It isn't a supported product: expect no roadmap commitments, no stability guarantees, and issues or pull requests answered when there's time. Fork it freely. Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
-The `CBN-xxx` and `CBN-EPIC-xxx` citations throughout the code and docs are internal task IDs from the project's own [Flaitron](https://github.com/fakeneuron/flaitron) plan. They aren't public issue numbers.
+The `CBN-xxx` and `CBN-EPIC-xxx` citations throughout the code and docs are internal task IDs from the project's own [flaitron](https://github.com/fakeneuron/flaitron) plan. They aren't public issue numbers.
 
 ## Why
 
-Flaitron already keeps one task per context window. The missing piece is the outer loop: which registered project, which next task, which platform still has tokens, which model class that task needs, and a report the operator can read without replaying the worker session.
+flaitron already keeps one task per context window. The missing piece is the outer loop: which registered project, which next task, which platform still has tokens, which model class that task needs, and a report the operator can read without replaying the worker session.
 
 ## Shape
 
 | Layer | Owns |
 |-------|------|
-| Flaitron (in each repo) | Plan, tasknotes, phases, commit-as-done, next-task cue |
+| flaitron (in each repo) | Plan, tasknotes, phases, commit-as-done, next-task cue |
 | Worker adapter (local subprocess) | Isolated CLI sessions (Grok Build, Codex, Claude Code, Cursor CLI, …) |
-| Caobunga | Registry, best-effort usage routing (degrades to installed order), drain loop, deterministic suite on every close (`just test` / `lint` / `typecheck` → `suite:` on the run record, CBN-EPIC-202.3; `proceed-on-green` continues only on `green`, CBN-EPIC-202.4, or past a park its worker committed with nothing but workflow files, CBN-443) and once before the first dispatch, refusing a repo whose suite is already failing (CBN-420), run ledger, status dashboard |
+| Caobunga | Registry, best-effort usage routing (degrades to installed order), drain loop, deterministic suite on every close (`just test` / `lint` / `typecheck` → `suite:` on the run record, CBN-EPIC-202.3; `proceed-on-green` continues only on `green`, CBN-EPIC-202.4, or past a park its worker committed with nothing but workflow files, CBN-443) and once before the first dispatch, and again before a dispatch whose HEAD is off the last green suite, refusing a repo whose suite is not green before launch (CBN-420, CBN-470, CBN-507), run ledger, status dashboard |
 
 Caobunga sits **beside** Fleet HQ, the operator's fleet dashboard and standards repo — not downstream of it. Fleet HQ's facts are about repositories as they exist on disk; caobunga's are about runs it performed. It reads each registered repo's own `.flaitron/PLAN.md`, its archived tasknotes, and its pinned `/ft-task` skill directory directly, and no Fleet HQ surface. Four words mean different things in the two systems — **rollup**, **digest**, **stats**, and **fleet-wide** — so check which one you are reading before merging the numbers: [docs/CONTRACT.md](docs/CONTRACT.md) §"Fleet boundary".
 
 ## Status
 
-Flaitron + Fleet HQ overlay landed; active work is tracked in the private repo this snapshot is exported from. Full behavior contract: [docs/CONTRACT.md](docs/CONTRACT.md) — see especially §Run record (schema, escalation/park/eligibility reasons, follow-up capture, new-row detection, suite), §Run loop (observe / gated / proceed-on-green, `--unattended` posture, operator-presence gate), §Worker interface (local-subprocess adapter), §Usage adapters + §Picker (best-effort routing), §Task-class → model map, §Status API + §Status UI, §External review, and §Epic rollup / §Daily fleet digest. Closure ingest (CBN-003): the archived tasknote is the narrative, Caobunga owns the run record.
+flaitron + Fleet HQ overlay landed; active work is tracked in the private repo this snapshot is exported from. Full behavior contract: [docs/CONTRACT.md](docs/CONTRACT.md) — see especially §Run record (schema, escalation/park/eligibility reasons, follow-up capture, new-row detection, suite), §Run loop (observe / gated / proceed-on-green, `--unattended` posture, operator-presence gate), §Worker interface (local-subprocess adapter), §Usage adapters + §Picker (best-effort routing), §Task-class → model map, §Status API + §Status UI, §External review, and §Epic rollup / §Daily fleet digest. Closure ingest (CBN-003): the archived tasknote is the narrative, Caobunga owns the run record.
 
 ## Entry points
 
@@ -54,13 +55,18 @@ invoking a slash command in whatever repo is open is a reflex.
 If the repo is not registered, the skill **refuses** and prints the `caobunga
 register` command for you to run yourself. It never registers on your behalf.
 
-To run the whole fleet, `caobunga fleet [--jobs N]` runs every enabled
+To run the whole fleet, `caobunga fleet [--jobs N] [--verbose]` runs every enabled
 project's `run` side by side, at most N (default 4) at once, each line prefixed
-`[slug]`, then prints one receipt. One repo stopping never halts the others, and
+`[slug]`, then prints an attention-first receipt with tasks run, commits landed, tier,
+duration and next action. Repetitive denial chatter is hidden; `--verbose` shows
+every child line. Interactive output uses the same styling as `run`. One repo stopping never halts the others, and
 there is no resume — run it again and repos with nothing eligible exit at once.
 A repo whose `run` exited 0 but whose invocation receipt says it stopped short
 (a park, a red suite) reads `incomplete (…)` on the receipt and fails the fleet
-(CBN-372); a park also names its resume and what the drain ran after it (CBN-443). One that could not write its receipt at all (a full disk) reads
+(CBN-372); a park also names its resume and what the drain ran after it (CBN-443).
+An exit 3 whose receipt is unsuccessful reads the same way and fails the fleet
+(CBN-468). One whose receipt is successful, or which names none, still reads
+`nothing eligible` and is a skip. One that could not write its receipt at all (a full disk) reads
 `receipt unwritten (…)` (CBN-442). Why it exists now after CBN-124 declined it: [docs/CONTRACT.md](docs/CONTRACT.md)
 §"Entry points" (CBN-312).
 
@@ -72,7 +78,7 @@ works from anywhere:
 uv tool install --editable ~/code/caobunga/backend
 ```
 
-`--editable` is load-bearing: without it the installed CLI drifts from the checkout it orchestrates. `caobunga --version` and `caobunga status` print a `source:` line (and fleet `status` a `hook:` line) so that drift is visible — see [docs/CONTRACT.md](docs/CONTRACT.md) §"Install provenance (CBN-169)".
+`--editable` is load-bearing: without it the installed CLI drifts from the checkout it orchestrates. `caobunga --version` and `caobunga status` (no argument) print a `source:` line (and fleet `status` a `hook:` line) so that drift is visible — see [docs/CONTRACT.md](docs/CONTRACT.md) §"Install provenance (CBN-169)".
 
 Skipping the install is fine for a one-off: `uv run --project
 ~/code/caobunga/backend caobunga <verb>` works from any directory. That is also
@@ -83,8 +89,7 @@ is the one invocation to reach for rather than the raw
 To use `/caobunga` from another repo, symlink it once:
 
 ```sh
-ln -s ~/code/caobunga/.claude/skills/caobunga   <repo>/.claude/skills/caobunga
-ln -s ~/code/caobunga/.claude/commands/caobunga.md <repo>/.claude/commands/caobunga.md
+ln -s ~/code/caobunga/.claude/skills/caobunga <repo>/.claude/skills/caobunga
 ```
 
 ## Interface (v1)
@@ -93,11 +98,11 @@ ln -s ~/code/caobunga/.claude/commands/caobunga.md <repo>/.claude/commands/caobu
 caobunga register <path> [--id SLUG] [--tier TIER] [--replace] [--provider NAME] [--model ID] [--providers LIST] [--clear-providers] [--bootstrap CMD] [--bootstrap-timeout S] [--clear-bootstrap] [--isolate | --no-isolate]
 caobunga providers [LIST] [--clear]   # show / set / clear the global allow-list for records without --providers
 caobunga projects
-caobunga status [project]      # + stale-pin warnings, [unattended] marker coverage, drift, new rows, target-tree state, and running receipts (live / stale + commits landed since)
+caobunga status [project]      # + stale-pin warnings, [unattended] marker coverage, drift, new rows, target-tree state, running receipts (live / stale + commits landed since), and baseline-red streaks
 caobunga status --seed         # fleet seeding worklist: every repo's obvious unmarked rows + paste-ready sed blocks
 caobunga run <project>          # honor registry tier
-caobunga fleet [--jobs N]       # run every enabled project, N at a time (default 4), one receipt
-caobunga digest                 # daily fleet rollup + follow-ups proposed + PLAN rows filed + stale receipts + model pins
+caobunga fleet [--jobs N] [--verbose] # run every enabled project, N at a time (default 4), one receipt
+caobunga digest [--days N]      # daily (or N-day) fleet rollup + follow-ups proposed + PLAN rows filed + stale receipts + baseline-red streaks + model pins
 ```
 
 `--provider` / `--providers` take worker tokens, not display names: `grok_cli`, `claude_code`, `codex`, `cursor_cli`, `opencode_cli` (registrable, but the local adapter has no launch recipe for it — [docs/CONTRACT.md](docs/CONTRACT.md) §"Registry").

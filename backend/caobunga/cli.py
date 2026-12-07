@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+import os
 import shlex
+import sys
 from collections import Counter
 from collections.abc import Callable
 from functools import wraps
@@ -17,11 +20,18 @@ from rich.table import Table
 
 from caobunga import __version__, install_provenance, pins
 from caobunga.digest import format_digest
-from caobunga.echo_style import run_echo
-from caobunga.errors import ReceiptUnwritten, ReportError, UserError
+from caobunga.echo_style import run_echo, should_style
+from caobunga.errors import ReceiptUnwritten, ReportError, RunInterrupted, UserError
 from caobunga.flaitron import PARK_UNCOMMITTED, marker_drift, park_commits, try_read_project
 from caobunga.fleet import DEFAULT_JOBS, fleet_exit, run_fleet
-from caobunga.invocation import running_verdicts, stale_receipts
+from caobunga.fleet_output import fleet_line, receipt_table
+from caobunga.invocation import (
+    BaselineStreak,
+    baseline_streaks,
+    fleet_receipt_read,
+    running_verdicts,
+    stale_receipts,
+)
 from caobunga.loop import execute_run
 from caobunga.models import (
     ID_PATTERN,
@@ -37,17 +47,21 @@ from caobunga.presence import read_tree
 from caobunga.recipes import hooks_available
 from caobunga.retained import report_retained, retained_worktrees
 from caobunga.status_render import (
+    baseline_off_queue,
+    baseline_streak_text,
     coverage_cell,
     dump_run_record,
     format_coverage,
     format_drift,
     format_fleet_seed,
     format_new_rows,
+    format_park_closed,
     format_pins,
     format_receipts,
     format_retained,
     format_seed_block,
     format_tree,
+    format_unattended_candidates,
     outcome_cell,
     retained_footer,
     review_cell,
@@ -58,6 +72,7 @@ from caobunga.status_render import (
 from caobunga.store import Store
 from caobunga.suite_verbs import probe_fitness
 from caobunga.usage import V1_PROVIDERS
+from caobunga.worker import ENV_IN_WORKER
 
 # Headless floor so fleet-table cells stay one line. Rich's no-tty default
 # is 80 columns, which wrapped the `verdict` column (CBN-160). A dumb tty
@@ -83,6 +98,19 @@ def _handle_user_error[F: Callable[..., Any]](func: F) -> F:
 
 def _store() -> Store:
     return Store()
+
+
+def _refuse_inside_worker(verb: str) -> None:
+    """Refuse a dispatch verb inside a worker session (CBN-524).
+
+    `local._default_spawn` sets `ENV_IN_WORKER` for every recipe, so a worker that
+    shells out to `caobunga run` / `fleet` cannot start a nested dispatch.
+    """
+    if os.environ.get(ENV_IN_WORKER):
+        raise UserError(
+            f"caobunga {verb} refuses inside a caobunga worker session "
+            f"({ENV_IN_WORKER} is set); a worker never starts a nested dispatch"
+        )
 
 
 _REINSTALL_HINT = "uv tool install --editable backend --force (from the caobunga repo root)"
@@ -178,7 +206,7 @@ def derive_id(resolved: Path, explicit: str | None) -> str:
     help="Show the version and exit.",
 )
 def cli() -> None:
-    """Multi-project Flaitron orchestrator."""
+    """Multi-project flaitron orchestrator."""
 
 
 @cli.command()
@@ -385,7 +413,7 @@ def status(project: str | None, seed: bool) -> None:
             row.tier.value,
             str(row.enabled).lower(),
             last.task_id if last else "—",
-            outcome_cell(last),
+            outcome_cell(last, None if read is None else read.tasks),
             suite_cell(last),
             review_cell(last),
             "—" if read is None else coverage_cell(read.coverage, drift),
@@ -400,14 +428,32 @@ def status(project: str | None, seed: bool) -> None:
 
 
 def _echo_fleet_footers(store: Store, rows: list[RegistryRecord], retained: list[str]) -> None:
-    """The fleet table's footers: retained worktrees, then stale receipts."""
+    """The fleet table's footers: retained worktrees, stale receipts, then baseline streaks."""
     _echo_lines(retained)
+    read = fleet_receipt_read(store, [row.id for row in rows])
     by_project: dict[str, list[tuple[InvocationResult, bool | None]]] = {}
-    for receipt, alive in running_verdicts(store, None):
+    for receipt, alive in read.verdicts:
         by_project.setdefault(receipt.project, []).append((receipt, alive))
     for row in rows:
         verdicts = by_project.get(row.id, [])
         _echo_lines(stale_lines(row, verdicts, stale_receipts(row, verdicts)))
+    _echo_lines(_streak_lines(rows, read.streaks, fleet=True))
+
+
+def _streak_lines(
+    rows: list[RegistryRecord], streaks: dict[str, BaselineStreak], *, fleet: bool = False
+) -> list[str]:
+    """One `baseline red since …` line per project the gate keeps refusing (CBN-472).
+
+    The fleet footer names the project; `status <id>` already has.
+    """
+    return [
+        f"{row.id}: {baseline_streak_text(streaks[row.id])}"
+        if fleet
+        else baseline_streak_text(streaks[row.id])
+        for row in rows
+        if row.id in streaks
+    ]
 
 
 def _echo_lines(lines: list[str]) -> None:
@@ -433,16 +479,24 @@ def _print_project_status(store: Store, record: RegistryRecord) -> None:
     last = store.last_run(record.id)
     if read is None:
         click.echo("coverage: (unreadable)")
+        # Record-only, so it survives an unreadable PLAN (CBN-519).
+        _echo_lines(format_unattended_candidates(last))
     else:
         for line in format_coverage(read.coverage):
             click.echo(line)
         for line in format_seed_block(read.coverage, record.path):
             click.echo(line)
         drift = [] if last is None else marker_drift(read.tasks, last.marked_tasks)
-        for line in format_drift(drift, last):
+        off_queue = (
+            []
+            if last is None
+            else baseline_off_queue(read.tasks, last.marked_tasks or (), retained or (), drift)
+        )
+        for line in format_drift(drift, last, off_queue):
             click.echo(line)
-        for line in format_new_rows(last):
+        for line in format_new_rows(last, read.tasks):
             click.echo(line)
+        _echo_lines(format_unattended_candidates(last))
         tree = read_tree(read, record.path, record.tier, last_run=last, retained=retained or ())
         for line in format_tree(tree):
             click.echo(line)
@@ -450,9 +504,11 @@ def _print_project_status(store: Store, record: RegistryRecord) -> None:
     verdicts = running_verdicts(store, record.id)
     for line in format_receipts(record, verdicts, stale_receipts(record, verdicts)):
         click.echo(line)
+    _echo_lines(_streak_lines([record], baseline_streaks(store, [record.id])))
     if last is None:
         click.echo("last run: (none)")
         return
+    _echo_lines(format_park_closed(last, None if read is None else read.tasks))
     click.echo("last run:")
     click.echo(dump_run_record(last), nl=False)
 
@@ -465,12 +521,14 @@ def run(project: str) -> None:
 
     proceed-on-green: drain the queue until nothing is eligible. Every launching
     tier requires the `[unattended]` marker (CBN-118) and refuses a dirty target
-    tree; escalation goes to the operator on failure at every tier.
+    tree; escalation goes to the operator on failure at every tier. Refuses
+    (exit 2) inside a caobunga worker session (CBN-524).
     """
     # Track the last record dumped by identity, not a bool: a later-tier run writes
     # one record per close, and a ReportError on close N carries a record no earlier
     # dump covered. A bare flag hid every close after the first (CBN-EPIC-9.5 F3).
     dumped: RunRecord | None = None
+    _refuse_inside_worker("run")
     # TTY-only emoji + color; piped output stays byte-identical (CBN-EPIC-449.4).
     echo = run_echo()
 
@@ -484,6 +542,15 @@ def run(project: str) -> None:
 
     try:
         record = execute_run(project, echo=echo, on_run=on_run)
+    except KeyboardInterrupt as exc:
+        # The receipt already says `interrupted` / 130; Click's own handler would exit 1 (CBN-500).
+        # The last record the run wrote is dumped as on every other stop (CBN-502).
+        # A closed stdout (SIGHUP) must not turn the 130 into a traceback; neither may a
+        # second ^C during the dump, since the interrupt guard is already restored here (CBN-504).
+        if isinstance(exc, RunInterrupted):
+            with contextlib.suppress(OSError, KeyboardInterrupt):
+                on_run(exc.record)
+        raise SystemExit(130) from None
     except ReportError as exc:
         on_run(exc.record)
         raise
@@ -501,6 +568,9 @@ def run(project: str) -> None:
 
 @cli.command()
 @click.option(
+    "--verbose", is_flag=True, help="Show every child line, including eligibility denials."
+)
+@click.option(
     "--jobs",
     type=click.IntRange(min=1),
     default=DEFAULT_JOBS,
@@ -508,32 +578,32 @@ def run(project: str) -> None:
     help="Most projects running at once.",
 )
 @_handle_user_error
-def fleet(jobs: int) -> None:
+def fleet(jobs: int, verbose: bool) -> None:
     """`run` every enabled project, at most --jobs at once; one receipt after.
 
     Each project is a child `caobunga run <slug>`, its output prefixed
-    `[slug]`. One project's stop never halts another; exit 2 / 3 are skips.
+    `[slug]`. One project's stop never halts another. Exit 2 is a skip, and so is
+    an exit 3 whose receipt is successful; an unsuccessful exit 3 fails the fleet.
+    Refuses (exit 2) inside a caobunga worker session (CBN-524).
     """
+    _refuse_inside_worker("fleet")
     slugs = [row.id for row in _store().list_projects() if row.enabled]
     if not slugs:
         click.echo("fleet: no enabled projects")
         return
     lock = Lock()
+    styled = should_style(sys.stdout.isatty(), os.environ)
 
     def echo(line: str) -> None:
+        rendered = fleet_line(line, styled=styled, verbose=verbose)
+        if rendered is None:
+            return
         with lock:
-            click.echo(line)
+            click.echo(rendered)
 
     click.echo(f"fleet: {len(slugs)} projects, jobs {jobs}")
     legs = run_fleet(slugs, jobs, echo=echo)
-    table = Table(title="fleet")
-    table.add_column("id")
-    table.add_column("exit")
-    table.add_column("meaning")
-    table.add_column("duration")
-    for leg in legs:
-        table.add_row(leg.slug, str(leg.exit_code), leg.meaning, f"{leg.seconds:.0f}s")
-    console.print(table)
+    console.print(receipt_table(legs, _store(), styled=styled, width=console.width))
     tally = Counter(leg.meaning for leg in legs)
     click.echo("fleet: " + " · ".join(f"{count} {meaning}" for meaning, count in tally.items()))
     code = fleet_exit(legs)
@@ -542,10 +612,17 @@ def fleet(jobs: int) -> None:
 
 
 @cli.command()
+@click.option(
+    "--days",
+    type=click.IntRange(min=1, max=3650),
+    default=1,
+    show_default=True,
+    help="Local calendar days to cover, ending today.",
+)
 @_handle_user_error
-def digest() -> None:
-    """Daily fleet rollup over run records, then the pin-freshness block."""
-    click.echo(format_digest(_store()), nl=False)
+def digest(days: int) -> None:
+    """Fleet rollup over run records for today (or the last N days), then the pin block."""
+    click.echo(format_digest(_store(), days=days), nl=False)
     # CLI-only (CBN-256): the live catalog probe stays out of `format_digest`,
     # which `GET /api/digest` also serves as a pure run-record read.
     click.echo("\n## Model pins\n")

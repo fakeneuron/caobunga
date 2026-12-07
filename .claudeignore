@@ -52,5 +52,5 @@ SCRATCHPAD.md
 !.dev.vars.example
 *.pem
 
-# Flaitron dogfood archive — tracked submodule content; .gitignore cannot exclude it.
+# flaitron dogfood archive — tracked submodule content; .gitignore cannot exclude it.
 .flaitron/core/.flaitron/

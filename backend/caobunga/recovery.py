@@ -2,12 +2,14 @@
 
 `recovery_steps` turns a finished (or found-dead) receipt and its last run into
 safe operator actions — never automatic cleanup or a generic retry. `_RECOVERY`
-maps a stop reason to its step. A leaf module: `models`, the flaitron façade and
-`text` cross in. Split out of `invocation.py` at CBN-399.
+maps a stop reason to its step. A leaf module: `models`, the flaitron façade,
+`text`, and `wait.is_usage_limit_line` cross in. Split out of `invocation.py`
+at CBN-399.
 """
 
 from __future__ import annotations
 
+import re
 import shlex
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from caobunga.models import (
     StopReason,
 )
 from caobunga.text import read_text_or_none
+from caobunga.wait import is_usage_limit_line
 
 _RECOVERY: dict[StopReason, str] = {
     StopReason.ACTIVE_RUN: (
@@ -40,9 +43,9 @@ _RECOVERY: dict[StopReason, str] = {
         "do not rewrite the historical run record."
     ),
     StopReason.BASELINE: (
-        "The suite was already failing on the clean tree before launch, so no worker ran. "
-        "Read the suite log, fix the failing, timed-out or refused verbs and rerun just test, "
-        "just lint and just typecheck to green, then rerun."
+        "The invocation finished and no worker ran. The clean-tree baseline was not green, "
+        "so nothing was dispatched. Read the closing line and the suite log: fix a failing "
+        "or refused verb. Then rerun just test, just lint and just typecheck to green."
     ),
     StopReason.UNPINNED: (
         "Review who changed the deferred row and its approval before a new invocation pins it; "
@@ -90,6 +93,25 @@ _RECOVERY: dict[StopReason, str] = {
         "authorizing continuation."
     ),
 }
+_BASELINE_CEILING = (
+    "The invocation finished and no worker ran. The clean-tree baseline was not green, "
+    "so nothing was dispatched. Read the closing line and the suite log: fix a failing "
+    "or refused verb, or rerun once a verb the ceiling killed while it was still "
+    "printing passes finishes under that ceiling. Then rerun just test, just lint "
+    "and just typecheck to green."
+)
+# `run_echo._verb_word` writes `<verb> timeout` into the baseline refusal the receipt keeps
+# as `detail`; the receipt carries no `Suite`, so a timed-out verb is read back from there.
+_TIMED_OUT_VERB = re.compile(r"\b(?:test|lint|typecheck) timeout\b")
+_JUST_MISSING_EXIT = 5
+# `run_echo.baseline_unsettled_message`'s marker in the receipt's `detail` (CBN-512).
+_UNSETTLED = re.compile(r"\bHEAD moved during \d+ baselines in a row\b")
+# `_baseline_recovery`'s mid-drain fix-it clause, without and with a ceiling-killed verb (CBN-510).
+_BASELINE_FIX = "fix the failing or refused verb, then rerun"
+_BASELINE_FIX_CEILING = (
+    "fix a failing or refused verb, or rerun once a verb the ceiling killed while it was "
+    "still printing passes finishes under that ceiling; then rerun"
+)
 _RECOVERY[StopReason.WORKER_START] = _RECOVERY[StopReason.PROVIDER]
 _RECOVERY[StopReason.REPORT] = _RECOVERY[StopReason.INTERRUPTED]
 _RECOVERY[StopReason.ORCHESTRATOR_ERROR] = _RECOVERY[StopReason.INTERRUPTED]
@@ -165,12 +187,46 @@ def cleanup_recovery(
     )
 
 
+def _usage_limit_partial(
+    last: RunRecord,
+    *,
+    tree: list[str] | None,
+    head_sha: str | None,
+    start_sha: str | None,
+) -> str | None:
+    """Name the exhausted provider when a usage-limit refusal left partial work (CBN-469).
+
+    CBN-213 re-picks only on a clean tree at an unmoved HEAD. Once the tree or
+    HEAD has moved, that refusal stays a worker failure. An unreadable HEAD is
+    not moved. A clean unmoved tree with no open tasknote stays on the
+    nothing-ran lines; an open tasknote there stays the missing-closure line
+    (CBN-293).
+    """
+    if last.escalation_reason not in (Escalation.WORKER_ERROR, Escalation.WORKER_EXITED):
+        return None
+    provider = last.provider
+    if provider is None or not is_usage_limit_line(last.summary):
+        return None
+    head_moved = head_sha is not None and start_sha is not None and head_sha != start_sha
+    if not tree and not head_moved:
+        return None
+    return (
+        f"{provider} is exhausted for {last.task_id}: a usage-limit refusal after "
+        "partial work (tree or HEAD moved), so the re-pick did not run. The partial "
+        f"work waits until {provider} has usage again; resume it attended and do not "
+        "relaunch it on another provider."
+    )
+
+
 def _outcome_recovery(
     last: RunRecord,
     *,
     nothing_ran: bool = False,
     worker_log: str | None = None,
     descoped: bool = False,
+    tree: list[str] | None = None,
+    head_sha: str | None = None,
+    start_sha: str | None = None,
 ) -> str:
     if last.escalation_reason is Escalation.REGISTRY_CHANGED:
         return (
@@ -209,10 +265,52 @@ def _outcome_recovery(
             f"Nothing ran for {last.task_id}: the provider refused before any work "
             "(clean tree, HEAD unmoved). Rerunning is safe once the provider has usage."
         )
+    partial = _usage_limit_partial(last, tree=tree, head_sha=head_sha, start_sha=start_sha)
+    if partial is not None:
+        return partial
     return (
         f"Committed closure evidence is missing for {last.task_id}. Inspect HEAD, tree, "
         "tasknote and worker log; resume partial work attended and verify the atomic "
         "PLAN/archive/deliverable commit before rerunning."
+    )
+
+
+def baseline_unsettled(detail: str) -> bool:
+    """Whether a `baseline` stop is the re-measure cap's, not a non-green suite (CBN-512)."""
+    return _UNSETTLED.search(detail) is not None
+
+
+def _baseline_recovery(result: InvocationResult, last: RunRecord | None) -> str:
+    """The baseline step. A record before the refusal means a worker did run (CBN-510).
+
+    A missing `just` (exit 5) is the machine's state, not a moved `HEAD`, so it
+    keeps the first-dispatch step whatever ran before.
+    """
+    commit = ""
+    if last is not None:
+        commit = f"commit {last.commit_sha[:12]}" if last.commit_sha else "no commit recorded"
+    if baseline_unsettled(result.detail):
+        ran = (
+            "The invocation finished and no worker ran."
+            if last is None
+            else f"The invocation finished; no further worker ran after {last.task_id} "
+            f"({commit}). Keep that record and its commit."
+        )
+        return (
+            f"{ran} HEAD moved during every baseline up to the re-measure cap, so no suite "
+            "measured the HEAD a worker would launch on. Find what commits while the suite "
+            "runs (a suite verb that commits, or another session), stop it, then rerun."
+        )
+    ceiling = _TIMED_OUT_VERB.search(result.detail) is not None
+    if last is None or result.legacy_exit_code == _JUST_MISSING_EXIT:
+        return _BASELINE_CEILING if ceiling else _RECOVERY[StopReason.BASELINE]
+    return (
+        f"The invocation finished; no further worker ran after {last.task_id} ({commit}). "
+        "Keep that record and its commit. The baseline before the next dispatch was not "
+        "green: HEAD moved off the last green suite (a commit the worker stacked or amended "
+        "during its suite, a park's commit, or your own). Read the closing line and the "
+        f"suite log, {_BASELINE_FIX_CEILING if ceiling else _BASELINE_FIX} just test, "
+        "just lint and just typecheck to green."
     )
 
 
@@ -251,8 +349,13 @@ def recovery_steps(
                 nothing_ran=nothing_ran,
                 worker_log=result.worker_log,
                 descoped=_parked_descoped(last, result.tasknote_path),
+                tree=result.tree,
+                head_sha=result.head_sha,
+                start_sha=start_sha,
             )
         )
+    elif reason is StopReason.BASELINE:
+        steps.append(_baseline_recovery(result, last))
     elif reason in _RECOVERY:
         steps.append(_RECOVERY[reason])
     elif reason not in _NO_RECOVERY_STOPS:

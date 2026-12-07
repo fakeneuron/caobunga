@@ -2,11 +2,17 @@
 
 import time
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from test_cli import _dead_pid, _running_receipt
+from test_cli import (
+    _count_receipt_reads,
+    _dead_pid,
+    _finished_receipt,
+    _receipt_names,
+    _running_receipt,
+)
 from test_store import green_suite
 
 import caobunga.invocation as invocation_module
@@ -20,6 +26,7 @@ from caobunga.models import (
     Outcome,
     RegistryRecord,
     RunRecord,
+    StopReason,
     Suite,
     SuiteVerb,
 )
@@ -74,13 +81,69 @@ def test_empty_registry(tmp_path: Path) -> None:
     assert body == "# Fleet digest — 2026-08-19\n\n(no registered projects)\n"
 
 
-def test_empty_day_keeps_project_headings(tmp_path: Path) -> None:
+def test_empty_day_folds_quiet_projects_into_one_line(tmp_path: Path) -> None:
+    """CBN-492: a quiet project gets no heading, only a name on the `No runs:` line."""
+    store = Store(tmp_path / "home")
+    for project_id in ("charts", "app"):
+        repo = tmp_path / project_id
+        repo.mkdir()
+        _register(store, project_id, repo)
+    body = format_digest(store, now=NOW)
+    assert body == "# Fleet digest — 2026-08-19\n\nNo runs: app, charts\n"
+
+
+def test_no_runs_line_follows_the_active_projects(tmp_path: Path) -> None:
+    store = Store(tmp_path / "home")
+    for project_id in ("app", "charts", "zeta"):
+        repo = tmp_path / project_id
+        repo.mkdir()
+        _register(store, project_id, repo)
+    store.write_run(_run("charts", "CBN-031", "Epic rollup writer."))
+    body = format_digest(store, now=NOW)
+    assert body == (
+        "# Fleet digest — 2026-08-19\n"
+        "\n"
+        "## charts\n"
+        "\n"
+        "- **CBN-031** (`closed`) — Epic rollup writer.\n"
+        "\n"
+        "---\n"
+        "\n"
+        "No runs: app, zeta\n"
+    )
+
+
+def test_days_window_covers_prior_local_days_with_dated_bullets(tmp_path: Path) -> None:
+    """CBN-492: `--days 3` reaches a burst two days back; each bullet names its day."""
     store = Store(tmp_path / "home")
     repo = tmp_path / "app"
     repo.mkdir()
     _register(store, "app", repo)
-    body = format_digest(store, now=NOW)
-    assert body == "# Fleet digest — 2026-08-19\n\n## app\n\n(no runs)\n"
+    store.write_run(
+        _run("app", "CBN-010", "Too old.", closed_at=datetime(2026, 8, 16, 18, tzinfo=UTC))
+    )
+    store.write_run(
+        _run("app", "CBN-011", "Burst.", closed_at=datetime(2026, 8, 17, 18, tzinfo=UTC))
+    )
+    store.write_run(_run("app", "CBN-012", "Today."))
+    body = format_digest(store, now=NOW, days=3)
+    assert body == (
+        "# Fleet digest — 2026-08-17 … 2026-08-19\n"
+        "\n"
+        "## app\n"
+        "\n"
+        "- 2026-08-17 **CBN-011** (`closed`) — Burst.\n"
+        "- 2026-08-19 **CBN-012** (`closed`) — Today.\n"
+    )
+
+
+def test_days_one_matches_the_default(tmp_path: Path) -> None:
+    store = Store(tmp_path / "home")
+    repo = tmp_path / "app"
+    repo.mkdir()
+    _register(store, "app", repo)
+    store.write_run(_run("app", "CBN-031", "Epic rollup writer."))
+    assert format_digest(store, now=NOW, days=1) == format_digest(store, now=NOW)
 
 
 def test_today_runs_only_and_summary_fields(tmp_path: Path) -> None:
@@ -123,11 +186,10 @@ def test_today_runs_only_and_summary_fields(tmp_path: Path) -> None:
     assert "**CBN-013** (`failed`) — Worker died." in body
     assert "CBN-014" not in body
     assert "Yesterday." not in body
-    assert "## charts" in body
-    assert "(no runs)" in body
+    assert "## charts" not in body
+    assert body.endswith("\nNo runs: charts\n")
     assert "Phase 1" not in body
     assert "hermes" not in body.lower()
-    assert body.index("## app") < body.index("## charts")
     assert body.index("CBN-031") < body.index("CBN-013")
 
 
@@ -174,7 +236,7 @@ def test_local_day_boundary_excludes_the_neighbouring_day(tmp_path: Path) -> Non
     body = format_digest(store, now=datetime(2026, 8, 23, 18, 0, 0, tzinfo=UTC))
     assert body.startswith("# Fleet digest — 2026-08-23\n")
     assert "TEST-3.9" not in body
-    assert "(no runs)" in body
+    assert body.endswith("No runs: toolkit\n")
 
 
 def test_follow_ups_render_count_then_lines(tmp_path: Path) -> None:
@@ -310,6 +372,62 @@ def test_a_run_without_new_rows_renders_exactly_as_before(tmp_path: Path) -> Non
     _register(store, "app", repo)
     run = _run("app", "CBN-031", "Epic rollup writer.")
     store.write_run(run.model_copy(update={"new_rows": None}))
+    body = format_digest(store, now=NOW)
+    assert body == (
+        "# Fleet digest — 2026-08-19\n\n## app\n\n- **CBN-031** (`closed`) — Epic rollup writer.\n"
+    )
+
+
+def test_candidates_render_after_new_rows_and_before_hermes(tmp_path: Path) -> None:
+    """CBN-520: the worker's `unattended-candidates:` value, verbatim, beside its rows."""
+    store = Store(tmp_path / "home")
+    repo = tmp_path / "app"
+    repo.mkdir()
+    _register(store, "app", repo)
+    run = _run("app", "CBN-031", "Epic rollup writer.")
+    store.write_run(
+        run.model_copy(
+            update={
+                "new_rows": [NewRow(task_id="CBN-999")],
+                "unattended_candidates": "CBN-999",
+                "hermes_verdict": "Sound close.",
+            }
+        )
+    )
+    body = format_digest(store, now=NOW)
+    assert body == (
+        "# Fleet digest — 2026-08-19\n"
+        "\n"
+        "## app\n"
+        "\n"
+        "- **CBN-031** (`closed`) — Epic rollup writer.\n"
+        "  - **new rows (1, 1 unmarked):**\n"
+        "    - CBN-999 — unmarked\n"
+        "  - **unattended candidates:** CBN-999\n"
+        "  - **hermes:** Sound close.\n"
+    )
+
+
+def test_candidates_render_verbatim_in_a_dated_window(tmp_path: Path) -> None:
+    """CBN-520: a `none (…)` value is shown as `status` shows it, and `--days` keeps the line."""
+    store = Store(tmp_path / "home")
+    repo = tmp_path / "app"
+    repo.mkdir()
+    _register(store, "app", repo)
+    run = _run("app", "CBN-031", "Epic rollup writer.")
+    store.write_run(run.model_copy(update={"unattended_candidates": "none (no filing this run)."}))
+    body = format_digest(store, now=NOW, days=2)
+    assert "  - **unattended candidates:** none (no filing this run).\n" in body
+
+
+def test_a_run_without_candidates_renders_exactly_as_before(tmp_path: Path) -> None:
+    """CBN-520: no line, no empty heading — the bullet is byte-identical to before."""
+    store = Store(tmp_path / "home")
+    repo = tmp_path / "app"
+    repo.mkdir()
+    _register(store, "app", repo)
+    run = _run("app", "CBN-031", "Epic rollup writer.")
+    store.write_run(run.model_copy(update={"unattended_candidates": None}))
     body = format_digest(store, now=NOW)
     assert body == (
         "# Fleet digest — 2026-08-19\n\n## app\n\n- **CBN-031** (`closed`) — Epic rollup writer.\n"
@@ -502,10 +620,49 @@ def test_digest_names_a_stale_receipt_and_what_landed_behind_it(
 
     body = format_digest(store, now=NOW)
 
-    app, quiet = body.split("## quiet")
+    app, quiet = body.split("No runs: ")
+    assert app.startswith("# Fleet digest — 2026-08-19\n\n## app\n\n(no runs)\n")
     assert (
         f"- **stale receipt** `{stale.receipt_id}` (NAS-12.N) — pid {stale.pid} gone, since "
     ) in app
     assert "last stage running; landed since start: 1 commit(s) — ebab88a feat: closed" in app
-    assert quiet == "\n\n(no runs)\n"
+    assert quiet == "quiet\n"
     assert store.load_invocation(stale.receipt_id).status.value == "running"
+
+
+def test_digest_names_a_baseline_red_streak_whatever_day(tmp_path: Path) -> None:
+    """CBN-472: a refusal writes no run record, so the streak is the only trace of it."""
+    store = Store(tmp_path / "home")
+    _register(store, "app", tmp_path / "app")
+    _register(store, "quiet", tmp_path / "quiet")
+    first = datetime(2026, 8, 17, 2, 14, tzinfo=UTC)
+    _finished_receipt(store, "app", first, StopReason.BASELINE)
+    _finished_receipt(store, "app", first + timedelta(days=1), StopReason.BASELINE)
+    _finished_receipt(store, "app", first + timedelta(days=2), StopReason.BASELINE)
+
+    body = format_digest(store, now=NOW)
+
+    assert body == (
+        "# Fleet digest — 2026-08-19\n\n## app\n\n(no runs)\n"
+        "- **baseline red since 2026-08-17T02:14:00Z (3 refusals)**\n\n"
+        "---\n\n"
+        "No runs: quiet\n"
+    )
+
+
+def test_digest_takes_one_fleet_receipt_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CBN-475: the stale bullet and the baseline-red bullet come from one directory walk."""
+    store = Store(tmp_path / "home")
+    _register(store, "app", tmp_path / "app")
+    _finished_receipt(store, "app", datetime(2026, 8, 17, 2, 14, tzinfo=UTC), StopReason.BASELINE)
+    stale = _running_receipt(store, "app", _dead_pid())
+    monkeypatch.setattr(invocation_module, "commits_since", lambda _root, _since: [])
+    reads = _count_receipt_reads(monkeypatch)
+
+    body = format_digest(store, now=NOW)
+
+    assert f"- **stale receipt** `{stale.receipt_id}`" in body
+    assert "- **baseline red since 2026-08-17T02:14:00Z (1 refusals)**" in body
+    assert sorted(reads) == _receipt_names(store)

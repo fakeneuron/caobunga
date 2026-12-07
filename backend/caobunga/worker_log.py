@@ -27,6 +27,9 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 _TOOL_INPUT_KEYS = ("command", "file_path", "path", "pattern", "url", "description")
 # Every tool-call progress and heartbeat activity line starts with this (CBN-EPIC-449.3).
 TOOL_PREFIX = "tool: "
+# `system` subtypes that report thinking, not progress. They made up about half of
+# every claude log (CBN-490). Every other subtype still logs.
+_DROPPED_SYSTEM_SUBTYPES = frozenset({"thinking_tokens"})
 
 
 # The heartbeat's path allow-list (CBN-458): these tools show their path; Bash
@@ -110,7 +113,10 @@ def compact_stream_line(line: str) -> tuple[list[str], list[str], list[str]]:
     if kind == "result":
         return _result_lines(event)
     if kind == "system":
-        return [f"system: {event.get('subtype', '?')}"], [], []
+        subtype = event.get("subtype", "?")
+        if isinstance(subtype, str) and subtype in _DROPPED_SYSTEM_SUBTYPES:
+            return [], [], []
+        return [clip(f"system: {subtype}")], [], []
     if kind == "rate_limit_event":
         info = event.get("rate_limit_info")
         info = info if isinstance(info, dict) else {}

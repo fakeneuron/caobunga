@@ -6,7 +6,8 @@ reads — `store.last_run` and the `probe_fitness` subprocess), the per-pick
 `eligibility:` and `unparsed:` echoes (`echo_eligibility`, `echo_unparsed`), the
 exit-3 message (`no_task_message`), the denial list both share (`denial_codes`),
 and the stop details (`unpinned_exit_detail`, `outcome_exit_detail`,
-`suite_exit_detail` and its `non_green_verbs`, `run_tally`). None of them decides anything: the stop
+`suite_exit_detail` and its `non_green_verbs`, `run_tally`,
+`baseline_refusal_message`). None of them decides anything: the stop
 classifiers and every `drain:` reason literal stay in `loop.py`, where
 `test_contract`'s drain guard source-reads them. A leaf module: the flaitron
 façade, `models`, `store`, and `suite_verbs` cross in, and nothing calls back
@@ -15,6 +16,7 @@ into `loop.py`. Split out of `loop.py` at CBN-EPIC-363.5.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
@@ -185,6 +187,109 @@ def _verb_word(verb: SuiteVerb) -> str:
     if verb.timed_out:
         return f"{verb.verb} timeout"
     return f"{verb.verb} refused: {verb.refused}"
+
+
+# A pass prefix on the timed-out verb's last line. The rest of the line is the
+# test title, so a word like "error" there is not a failure (CBN-470).
+_PASS_TAIL = re.compile(r"^(?:ok\b|PASS(?:ED)?\b|[✓✔])")
+_FAIL_PREFIX = re.compile(r"^(?:not ok\b|FAIL(?:ED)?\b|ERROR\b)", re.IGNORECASE)
+
+
+def passing_tail(detail: str | None) -> bool:
+    """The verb's last line is a pass prefix, not a failure prefix (CBN-470)."""
+    if not detail:
+        return False
+    if _FAIL_PREFIX.match(detail):
+        return False
+    return _PASS_TAIL.match(detail) is not None
+
+
+def _seconds(duration: float) -> str:
+    whole = round(duration)
+    if abs(duration - whole) < 0.05:
+        return str(whole)
+    return f"{duration:.1f}"
+
+
+def _ceiling_pass_clause(suite: Suite) -> str | None:
+    """Name each timed-out verb whose captured tail was still printing passes.
+
+    Only when those verbs are the whole non-green set. A red or refused verb
+    beside them keeps the fix-it sentence (CBN-470 review).
+    """
+    hits = [verb for verb in suite.verbs if verb.timed_out and passing_tail(verb.detail)]
+    if not hits:
+        return None
+    if any(not _verb_green(verb) and verb not in hits for verb in suite.verbs):
+        return None
+    parts = [f"`just {verb.verb}` hit its {_seconds(verb.duration)}s ceiling" for verb in hits]
+    if len(parts) == 1:
+        joined = parts[0]
+        finish = "rerun once that verb finishes under its ceiling"
+    else:
+        joined = ", ".join(parts[:-1]) + " and " + parts[-1]
+        finish = "rerun once those verbs finish under their ceilings"
+    return f"{joined} while the captured tail was still printing passes — {finish}"
+
+
+def baseline_refusal_message(
+    project_id: str, task_id: str, suite: Suite, where: str, *, after: RunRecord | None = None
+) -> str:
+    """The baseline `UserError`: the invocation finished, and no (further) worker ran (CBN-470).
+
+    A timed-out verb whose last line is still a pass says the ceiling killed it,
+    unless another verb is red, refused, or a timeout with no pass tail.
+    Every other non-green baseline keeps the fix-it-to-green sentence.
+
+    `after` is this invocation's previous record, on a mid-drain re-baseline
+    (CBN-510). A worker did run then, and the red may be its own stacked
+    commit's, so the message names that record and blames no one.
+    """
+    verbs = non_green_verbs(suite)
+    if after is None:
+        head = (
+            f"{project_id}: invocation finished — no worker ran. "
+            f"The suite baseline is {suite.verdict.value} on the clean tree before launch "
+            f"({verbs}); not dispatching {task_id}"
+        )
+        fix = " onto a failure it did not cause — fix it to green, then re-run"
+    else:
+        head = (
+            f"{project_id}: invocation finished — {_no_further_worker(after)}. "
+            f"The suite baseline is {suite.verdict.value} on the clean tree before the next "
+            f"launch ({verbs}); not dispatching {task_id}"
+        )
+        fix = (
+            ". HEAD moved off the last green suite, so the failure is in a commit made "
+            "since — fix it to green, then re-run"
+        )
+    ceiling = _ceiling_pass_clause(suite)
+    if ceiling is not None:
+        return f"{head}. {ceiling}. {where}"
+    return f"{head}{fix}. {where}"
+
+
+def _no_further_worker(after: RunRecord) -> str:
+    commit = f"commit {after.commit_sha[:12]}" if after.commit_sha else "no commit recorded"
+    return f"no further worker ran after {after.task_id} ({commit})"
+
+
+def baseline_unsettled_message(
+    project_id: str, task_id: str, moves: int, head: str, *, after: RunRecord | None = None
+) -> str:
+    """The baseline re-measure cap's `UserError` (CBN-512).
+
+    `HEAD` moved during every baseline, so no suite measured the one a worker
+    would launch on. `after` is this invocation's previous record, as in
+    `baseline_refusal_message`.
+    """
+    ran = "no worker ran" if after is None else _no_further_worker(after)
+    return (
+        f"{project_id}: invocation finished — {ran}. HEAD moved during {moves} baselines "
+        f"in a row (now {head[:12]}); not dispatching {task_id}. Something keeps "
+        "committing while the suite runs — a suite verb that commits, or another "
+        "session — stop it, then re-run."
+    )
 
 
 def no_task_message(project_id: str, denied: list[Denial], unparsed: list[UnparsedRow]) -> str:

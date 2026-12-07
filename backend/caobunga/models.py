@@ -547,6 +547,11 @@ class RunRecord(_ContractModel):
     # reach the digest and `caobunga status` before the picker denies them
     # for want of a marker nobody knew to seed.
     new_rows: list[NewRow] | None = None
+    # The worker note's Final Summary `unattended-candidates:` value, verbatim
+    # (CBN-519). Optional at schema_version 1 per §Compatibility. Report-only like
+    # `new_rows`: the rows a filing's predicate admitted, for the operator to
+    # consider marking — nothing seeds, marks, or dispatches on it.
+    unattended_candidates: str | None = None
     # Where this run's worker stdout/stderr was teed (CBN-162). Optional at
     # schema_version 1 per §Compatibility. A path, never contents — the
     # deny-list already forbids "worker transcripts, raw CLI stdout" from every
@@ -621,10 +626,10 @@ class RunRecord(_ContractModel):
         lines = [line.strip() for line in value]
         return [line for line in lines if line] or None
 
-    @field_validator("hermes_verdict")
+    @field_validator("hermes_verdict", "unattended_candidates")
     @classmethod
     def _blank_verdict_is_none(cls, value: str | None) -> str | None:
-        """A blank verdict is undeclared — the string form of the list rule above."""
+        """A blank string is undeclared — the string form of the list rule above."""
         if value is None:
             return None
         return value.strip() or None

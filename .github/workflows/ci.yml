@@ -17,6 +17,8 @@ on:
 
 permissions:
   contents: read
+  # Lets the coverage-base step find the last green run (Fleet HQ NAT-600).
+  actions: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -102,7 +104,7 @@ jobs:
       # match this repo's .python-version if it differs.
       - name: Set up Python + uv
         if: steps.layout.outputs.be != '' || steps.layout.outputs.fe != ''
-        uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           python-version: '3.13'
           enable-cache: true
@@ -207,29 +209,123 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.base_ref }}
           PUSH_BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          BRANCH: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
           # Both triggers are handled on purpose. A PR-only coverage gate is the
           # textbook deployment, but this fleet commits directly to `main`
-          # (~/Code/CLAUDE.md), so PR-only would ship a gate that never runs.
-          # On a push, `github.event.before` is the previous head. Values come
-          # in as env vars, never interpolated into the script body, so a
-          # branch name cannot inject shell.
+          # (~/Code/CLAUDE.md), so PR-only would ship a gate that never runs —
+          # the same "installed and never invoked" defect this gate was added
+          # to remove. Values come in as env vars, never interpolated into the
+          # script body, so a branch name cannot inject shell.
+          #
+          # On a push the base is the head of the last GREEN push run of this
+          # workflow on this branch (NAT-600), not `github.event.before`. A
+          # push whose run failed or was cancelled (cancel-in-progress) before
+          # this step never had its lines gated; diffing from the previous head
+          # would skip them for good. Needs the job's `actions: read`. The
+          # green SHA must still be an ancestor of HEAD (a force-push can
+          # orphan it). Any lookup failure, or no green run yet, falls back to
+          # `github.event.before` — the lookup can widen the gate, never break it.
+          # A red gate therefore stays red until those lines are covered:
+          # pushing again no longer moves the base past them. Any other event
+          # (workflow_dispatch, schedule) has no pushed lines and skips.
+          #
+          # Hardening (NAT-615): a failed lookup warns rather than falling back
+          # silently (a missing `actions: read` would otherwise quietly undo
+          # NAT-600). Runs list newest-created first, not in commit order
+          # (re-runs, concurrent pushes), so of the recent green SHAs the one
+          # nearest HEAD among its ancestors wins. A green base more than
+          # `max_behind` commits back means some job has been red that long;
+          # warn and fall back rather than widen the diff without bound. A tag
+          # push has no branch history to look up and skips.
+          #
+          # The cap counts only ungated commits (NAT-696, NAT-702): those
+          # pushed before this push, `green..merge-base(before, HEAD)`, that
+          # touch something outside `.flaitron`, following every merge parent
+          # (`--full-history`). After a force-push the old tip is fetched by
+          # SHA when the clone lacks it (a failed fetch warns); with no
+          # before, a failed fetch, or no merge-base, the count runs to HEAD. This push's own commits are gated
+          # by this run however many it batches, and `.flaitron/**`-only
+          # commits carry no coverable lines, so widening the base past either
+          # loses nothing the gate checks (under the deposit's `paths-ignore`
+          # the latter start no run at all).
+          max_behind=50
           base=""
+          why=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             base="origin/$PR_BASE"
-          elif [ -n "${PUSH_BEFORE:-}" ] \
-            && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] \
-            && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-            base="$PUSH_BEFORE"
+            why="PR base"
+          elif [ "$EVENT_NAME" = "push" ] && [ "${REF_TYPE:-}" = "tag" ]; then
+            echo "::notice::Tag push — no branch history to diff against."
+          elif [ "$EVENT_NAME" = "push" ]; then
+            # `owner/repo/.github/workflows/ci.yml@refs/heads/main` -> `ci.yml`;
+            # strip only the `@refs/…` suffix: the path and the branch may each hold an `@`.
+            wf="${WORKFLOW_REF%@refs/*}"
+            wf="${wf##*/}"
+            err="$(mktemp)"
+            if ! greens="$(gh run list --workflow "$wf" --branch "$BRANCH" --event push --status success \
+              --limit 20 --json headSha --jq '.[].headSha' 2>"$err")"; then
+              echo "::warning::Last-green run lookup failed ($(head -n 1 "$err")); falling back to the previous head. Does the job grant \`actions: read\`?"
+              greens=""
+            fi
+            rm -f "$err"
+            green=""
+            behind=""
+            while read -r sha; do
+              [ -n "$sha" ] || continue
+              git cat-file -e "${sha}^{commit}" 2>/dev/null || continue
+              git merge-base --is-ancestor "$sha" HEAD 2>/dev/null || continue
+              n="$(git rev-list --count "${sha}..HEAD")"
+              if [ -z "$behind" ] || [ "$n" -lt "$behind" ]; then
+                green="$sha"
+                behind="$n"
+              fi
+            done <<< "$greens"
+            if [ -n "$green" ]; then
+              upto=HEAD
+              if [ -n "${PUSH_BEFORE:-}" ] \
+                && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+                if ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                  err="$(mktemp)"
+                  if ! git fetch -q --no-tags origin "$PUSH_BEFORE" 2>"$err"; then
+                    echo "::warning::Could not fetch the previous head $PUSH_BEFORE ($(head -n 1 "$err")); the cap counts to HEAD, this push's own commits included."
+                  fi
+                  rm -f "$err"
+                fi
+                if mb="$(git merge-base "$PUSH_BEFORE" HEAD 2>/dev/null)"; then
+                  upto="$mb"
+                fi
+              fi
+              ungated="$(git rev-list --count --full-history "${green}..${upto}" -- . ':(exclude).flaitron')"
+              if [ "$ungated" -gt "$max_behind" ]; then
+                echo "::warning::Last green run ($green) is $ungated ungated commits behind this push (cap $max_behind) — a job has been red that long; falling back to the previous head."
+                green=""
+              fi
+            fi
+            if [ -n "$green" ]; then
+              base="$green"
+              why="last green run"
+            elif [ -n "${PUSH_BEFORE:-}" ] \
+              && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] \
+              && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              base="$PUSH_BEFORE"
+              why="previous head; no usable green run"
+            fi
           fi
           if [ -z "$base" ]; then
-            # First push to a new branch, a force-push, or a squashed history:
-            # there is no honest base to diff against. Skip loudly rather than
-            # comparing against something wrong.
+            # First push to a new branch, a force-push whose old tip is
+            # unknown, or a squashed history: there is no honest base to diff
+            # against. Skip loudly rather than comparing against something
+            # wrong. (A fetched old tip is a usable base: diff-cover diffs
+            # from its merge-base with HEAD.)
             echo "::notice::No usable diff base — changed-line coverage gate skipped for this run."
           else
-            echo "Coverage diff base: $base"
+            echo "Coverage diff base: $base ($why)"
           fi
           echo "ref=$base" >> "$GITHUB_OUTPUT"
 

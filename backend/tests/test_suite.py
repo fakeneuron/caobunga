@@ -66,7 +66,7 @@ def test_red_verb_folds_to_red_and_keeps_its_last_line(
     store, repo = _registered_repo(tmp_path)
     _has_just(monkeypatch)
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         if argv[-1] == "lint":
             return 1, "F401 unused import\nFound 1 error.\n"
         return 0, "ok\n"
@@ -82,7 +82,7 @@ def test_detail_strips_ansi_escapes(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     store, repo = _registered_repo(tmp_path)
     _has_just(monkeypatch)
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         return 0, "\x1b[2m Duration \x1b[22m 6.11s\x1b[2m (tests 7.10s)\x1b[22m\n\x1b[0m\x1b[K\n"
 
     measured = run_suite(repo, store, run=run)
@@ -94,7 +94,7 @@ def test_detail_skips_script_echo_lines(tmp_path: Path, monkeypatch: pytest.Monk
     store, repo = _registered_repo(tmp_path)
     _has_just(monkeypatch)
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         if argv[-1] == "test":
             return 0, "769 passed in 95.9s\n\u203a frontend: vitest\n"
         if argv[-1] == "lint":
@@ -113,7 +113,7 @@ def test_detail_skips_just_recipe_error(tmp_path: Path, monkeypatch: pytest.Monk
     store, repo = _registered_repo(tmp_path)
     _has_just(monkeypatch)
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         if argv[-1] == "test":
             return 1, "3 failed\nerror: Recipe `test` failed on line 9 with exit code 1\n"
         return 0, "ok\n"
@@ -130,7 +130,7 @@ def test_detail_prefers_a_real_count_over_swift_testing_empty_trailer(
     _has_just(monkeypatch)
     xctest = "\t Executed 318 tests, with 0 failures (0 unexpected) in 9.1 (9.2) seconds\n"
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         if argv[-1] == "test":
             noise = "◇ Test run started.\n↳ Testing Library Version: 6.0\n"
             return 0, xctest + noise + "✔ Test run with 0 tests in 0 suites passed\n"
@@ -153,7 +153,7 @@ def test_detail_keeps_a_result_line_that_starts_with_an_angle(
     store, repo = _registered_repo(tmp_path)
     _has_just(monkeypatch)
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         return 1, "E   assert 1 == 2\n>       assert x == 1\n"
 
     measured = run_suite(repo, store, run=run)
@@ -164,7 +164,7 @@ def test_timeout_is_a_result_not_a_raise(tmp_path: Path, monkeypatch: pytest.Mon
     store, repo = _registered_repo(tmp_path)
     _has_just(monkeypatch)
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         if argv[-1] == "test":
             raise subprocess.TimeoutExpired(list(argv), timeout, output="collecting ...\n")
         return 0, "ok\n"
@@ -186,7 +186,7 @@ def test_refusal_records_every_verb_and_runs_nothing(
     _has_just(monkeypatch)
     calls: list[str] = []
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         calls.append(argv[-1])
         return 0, ""
 
@@ -210,7 +210,7 @@ def test_missing_recipe_folds_refused_beside_green_verbs(
     store, repo = _registered_repo(tmp_path)
     _has_just(monkeypatch)
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         if argv[-1] == "typecheck":
             return 1, "error: justfile does not contain recipe `typecheck`\n"
         return 0, "ok\n"
@@ -232,7 +232,7 @@ def test_runner_error_becomes_a_refused_verb_never_a_raise(
     store, repo = _registered_repo(tmp_path)
     _has_just(monkeypatch)
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         if argv[-1] == "typecheck":
             raise OSError(13, "Permission denied")
         return 0, "ok\n"
@@ -252,7 +252,7 @@ def test_echo_line_names_verdict_and_every_verb(
     store, repo = _registered_repo(tmp_path)
     _has_just(monkeypatch)
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         if argv[-1] == "lint":
             raise subprocess.TimeoutExpired(list(argv), timeout)
         return (2 if argv[-1] == "test" else 0), "x\n"
@@ -273,7 +273,7 @@ def test_every_verb_runs_under_the_fleet_suite_lock(
     _has_just(monkeypatch)
     held: list[bool] = []
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         with store.suite_lock_path.open("r+") as fh:
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -321,7 +321,7 @@ def test_on_verb_names_each_verb_before_it_runs(
     _has_just(monkeypatch)
     seen: list[str] = []
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         seen.append(f"ran {argv[-1]}")
         return 0, "ok\n"
 
@@ -343,7 +343,7 @@ def test_a_queued_verb_says_it_waits_then_runs(
         waits.append("waiting")
         waiting.set()
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         return 0, "ok\n"
 
     def measure() -> None:

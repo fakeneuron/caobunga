@@ -53,3 +53,11 @@ SCRATCHPAD.md
 
 # Claude Code runtime
 .claude/scheduled_tasks.lock
+
+# Ephemeral repo map (NAT-G008 Part A): fetched from the weekly arch-health
+# artifact (`gh run download -n arch-health -D arch`), never committed.
+/arch/
+
+# Cloudflare Worker local secrets (`wrangler dev`) — not matched by .env*; keep .dev.vars.example for docs
+.dev.vars*
+!.dev.vars.example

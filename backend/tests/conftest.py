@@ -20,6 +20,7 @@ from caobunga.suite import SuiteRun
 from caobunga.text import normalize_terminal_line
 from caobunga.usage import Leftover, ProviderUsage, RunFn, WhichFn
 from caobunga.worker import (
+    ENV_IN_WORKER,
     STATUS_ERROR,
     STATUS_EXITED,
     STATUS_PROCESSING,
@@ -83,6 +84,16 @@ def _stub_live_pins_check_all(monkeypatch: pytest.MonkeyPatch) -> None:
         return _REAL_PINS_CHECK_ALL(which=which, run=run, timeout=timeout)
 
     monkeypatch.setattr(pins_mod, "check_all", stubbed_check_all)
+
+
+@pytest.fixture(autouse=True)
+def _clear_worker_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop the worker marker so the suite passes inside a caobunga worker (CBN-524).
+
+    When caobunga dispatches itself, the worker runs this suite with
+    ``ENV_IN_WORKER`` set, and every CLI ``run`` / ``fleet`` test would refuse.
+    """
+    monkeypatch.delenv(ENV_IN_WORKER, raising=False)
 
 
 @pytest.fixture
@@ -416,26 +427,26 @@ class FakeWorker:
             provider=provider,
         )
 
-    def send(self, session: Session, message: str) -> None:  # noqa: ARG002
+    def send(self, session: Session, message: str) -> None:
         if not message:
             raise UserError("message must not be empty")
         self.messages.append(message)
         if self.on_send is not None:
             self.on_send(message)
 
-    def status(self, session: Session) -> str:  # noqa: ARG002
+    def status(self, session: Session) -> str:
         return self.state
 
-    def exit_code(self, session: Session) -> int | None:  # noqa: ARG002
+    def exit_code(self, session: Session) -> int | None:
         return None
 
-    def stderr_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stderr_tail(self, session: Session) -> tuple[str, ...]:
         return ()
 
-    def stdout_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stdout_tail(self, session: Session) -> tuple[str, ...]:
         return ()
 
-    def activity(self, session: Session) -> tuple[int, str | None]:  # noqa: ARG002
+    def activity(self, session: Session) -> tuple[int, str | None]:
         return (0, None)
 
     def shutdown(self, session: Session) -> None:
@@ -511,7 +522,7 @@ class _BusyWorker:
 
     def launch(
         self,
-        cwd: Path | str,  # noqa: ARG002
+        cwd: Path | str,
         *,
         provider: str | None = None,
         model: str | None = None,
@@ -529,26 +540,26 @@ class _BusyWorker:
             provider=provider,
         )
 
-    def send(self, session: Session, message: str) -> None:  # noqa: ARG002
+    def send(self, session: Session, message: str) -> None:
         self._on_send()
 
-    def status(self, session: Session) -> str:  # noqa: ARG002
+    def status(self, session: Session) -> str:
         self.polls += 1
         if self.polls <= self._busy_polls:
             return STATUS_PROCESSING
         self.settled = True
         return STATUS_EXITED
 
-    def exit_code(self, session: Session) -> int | None:  # noqa: ARG002
+    def exit_code(self, session: Session) -> int | None:
         return None
 
-    def stderr_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stderr_tail(self, session: Session) -> tuple[str, ...]:
         return ()
 
-    def stdout_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stdout_tail(self, session: Session) -> tuple[str, ...]:
         return ()
 
-    def activity(self, session: Session) -> tuple[int, str | None]:  # noqa: ARG002
+    def activity(self, session: Session) -> tuple[int, str | None]:
         return (0, None)
 
     def shutdown(self, session: Session) -> None:
@@ -574,13 +585,13 @@ class _ExitedWorker(_BusyWorker):
         self._stderr_line = stderr_line
         self._stdout_line = stdout_line
 
-    def exit_code(self, session: Session) -> int | None:  # noqa: ARG002
+    def exit_code(self, session: Session) -> int | None:
         return self._code
 
-    def stderr_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stderr_tail(self, session: Session) -> tuple[str, ...]:
         return _tail(self._stderr_line)
 
-    def stdout_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stdout_tail(self, session: Session) -> tuple[str, ...]:
         return _tail(self._stdout_line)
 
 
@@ -647,7 +658,7 @@ class _UsageLimitThenCloseWorker(_BusyWorker):
     def _limiting(self) -> bool:
         return self._always or self.launch_count <= 1
 
-    def send(self, session: Session, message: str) -> None:  # noqa: ARG002
+    def send(self, session: Session, message: str) -> None:
         if self._limiting:
             if self._dirty is not None:
                 self._dirty()
@@ -660,13 +671,13 @@ class _UsageLimitThenCloseWorker(_BusyWorker):
             return STATUS_ERROR if self._code != 0 else STATUS_EXITED
         return super().status(session)
 
-    def exit_code(self, session: Session) -> int | None:  # noqa: ARG002
+    def exit_code(self, session: Session) -> int | None:
         return self._code if self._limiting else 0
 
-    def stderr_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stderr_tail(self, session: Session) -> tuple[str, ...]:
         return _tail(self._stderr if self._limiting else None)
 
-    def stdout_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stdout_tail(self, session: Session) -> tuple[str, ...]:
         return _tail(self._stdout if self._limiting else None)
 
     def shutdown(self, session: Session) -> None:

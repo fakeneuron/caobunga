@@ -1167,6 +1167,39 @@ def test_running_invocations_none_scans_every_project(tmp_path: Path) -> None:
     assert [r.project for r in store.running_invocations("beta")] == ["beta"]
 
 
+def test_running_invocations_come_back_oldest_first(tmp_path: Path) -> None:
+    """CBN-475: rebuilt on the newest-first text walk, the order callers see is unchanged."""
+    from caobunga.invocation import InvocationTrace
+
+    store = Store(tmp_path)
+    receipt_ids = []
+    for project in ("alpha", "beta", "gamma"):
+        trace = InvocationTrace(project, store)
+        trace.checkpoint()
+        receipt_ids.append(trace.result.receipt_id)
+    assert [r.receipt_id for r in store.running_invocations(None)] == sorted(receipt_ids)
+
+
+def test_running_receipt_takes_only_a_running_receipt_named_by_its_file(tmp_path: Path) -> None:
+    """CBN-475: the per-receipt parse the running scan and the fleet read share."""
+    from caobunga.invocation import InvocationTrace
+
+    store = Store(tmp_path)
+    trace = InvocationTrace("alpha", store)
+    trace.checkpoint()
+    stem = trace.result.receipt_id
+    text = store.invocation_file(stem).read_text(encoding="utf-8")
+
+    taken = Store.running_receipt(stem, text)
+    assert taken is not None
+    assert taken.receipt_id == stem
+    # A body naming another file would be rewritten there, so it is not this file's.
+    assert Store.running_receipt("0" * 8, text) is None
+    terminal = text.replace("\nstatus: running\n", "\nstatus: complete\n")
+    assert Store.running_receipt(stem, terminal) is None
+    assert Store.running_receipt(stem, "x\nstatus: running\n: [") is None
+
+
 def test_legacy_v2_close_without_worktree_loads_and_renders_untagged(tmp_path: Path) -> None:
     """A record from before CBN-EPIC-450.6 has no `worktree`: not isolated, never "not landed"."""
     store = Store(tmp_path / "home")

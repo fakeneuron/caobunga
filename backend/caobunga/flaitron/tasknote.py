@@ -247,6 +247,17 @@ _ANY_HEADING = re.compile(r"^#{1,3}\s")
 # what a producer's table means.
 _LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$")
 _FOLLOW_UPS_MAX = 10
+# Flaitron's `unattended-candidates:` report line (CBN-519), which an unattended
+# closure copies into its Final Summary (`SPEC/unattended-candidacy.md`
+# §"Persistence"). The fleet writes it bare, as a list item, and with the label
+# bolded either side of the colon, whole-line bolded, or wrapped in a code span;
+# it must open the line, so a receipt or prose that merely quotes the literal is
+# not the line. `open` is the wrapper the line opened with, whose closer
+# `extract_unattended_candidates` drops from the value.
+_CANDIDATES_LINE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?P<open>`|\*\*)?unattended-candidates"
+    r"(?P<sep>:\*\*|\*\*:|:)\s*(?P<value>.*?)\s*$"
+)
 
 
 _DOC_DRIFT_LEAD = re.compile(r"[*_`\s]*doc-drift\b", re.IGNORECASE)
@@ -292,6 +303,34 @@ def extract_follow_ups(text: str) -> list[str] | None:
         if item is not None:
             found.append(clip(item.group(1)))
     return found[:_FOLLOW_UPS_MAX] or None
+
+
+def extract_unattended_candidates(text: str) -> str | None:
+    """The Final Summary's `unattended-candidates:` value, verbatim; None when absent.
+
+    Report-only (CBN-519): the value is the filer's string — IDs, `none`, or
+    `none (…)` with a reason — and is not parsed into ids, since that would be
+    caobunga defining a producer's format (§"Fleet boundary"). Only the Final
+    Summary region is read, so a Testing Notes receipt that greps for the
+    literal never counts; fenced lines are skipped; the first match wins.
+    """
+    match = _FINAL_SUMMARY.search(text)
+    if not match:
+        return None
+    lines = match.group(1).splitlines()
+    for line, in_fence in zip(lines, fence_mask(lines), strict=True):
+        found = None if in_fence else _CANDIDATES_LINE.match(line)
+        if found is None:
+            continue
+        value = found["value"]
+        opened = found["open"]
+        if opened == "`" or (opened == "**" and found["sep"] == ":"):
+            # The wrapper closes inside the value (`` `…: X` (why) ``,
+            # `**…: X**`); drop that one closer, keep any prose tail.
+            value = value.replace(opened, "", 1).strip()
+        if value:
+            return clip(value)
+    return None
 
 
 # Flaitron's Phase 3 `**External review**` box (CORE-656), ticked or not. The
@@ -343,7 +382,8 @@ def external_review_box(text: str) -> ExternalReviewBox:
     `## ⚡ Notes` instead (CBN-330), read by the same leading-`N/A` rule, with an
     empty or unfilled `<…>` value as `missing`. A micro note without that line
     predates it — v6 micro notes and the retired `/ft-micro-task`'s
-    `## ✅ Recap` notes had no review by design — so its absence reads `na`.
+    `## ✅ Recap` notes had no review by design — or folded it into the
+    template's `**N/A:**` line (v8.3.0, CBN-473), so its absence reads `na`.
     The label counts only on a micro note; on a full note the box decides. The
     first unfenced box or label wins; one quoted inside a fence is not the
     note's own.

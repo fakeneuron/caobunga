@@ -280,6 +280,7 @@ def _write(
         summary=snap.summary,
         follow_ups=snap.follow_ups,
         new_rows=snap.new_rows,
+        unattended_candidates=snap.unattended_candidates,
         log_path=snap.log_path,
         escalation_reason=snap.escalation,
         park_reason=snap.park_reason,
@@ -305,15 +306,17 @@ def _save_suite_log(
     pairs with `runs/` by filename on the CBN-148 rule, no pointer field. One
     `suite:` line, echo-only like `foreign:`: the record already carries the
     verdict and every per-verb fact. Nothing to save when nothing ran — a park
-    or a failure — and `run.suite` is `None` on exactly those.
+    or a failure — and `run.suite` is `None` on exactly those. A save `OSError` never
+    aborts the close; it echoes `suite: log not saved: <exc>` ahead of the fold (CBN-515).
     """
     if run.suite is None:
         return
     if log is not None:
         try:
             store.save_suite(run.project, compact_utc(run.closed_at), run.task_id, log)
-        except OSError:
-            pass
+        except OSError as exc:
+            if echo is not None:
+                echo(f"suite: log not saved: {exc}")
     if echo is not None:
         echo(echo_line(run.suite))
 

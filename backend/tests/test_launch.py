@@ -176,19 +176,19 @@ def test_uninstalled_pin_is_unlaunchable(tmp_path: Path, caobunga_home: Path) ->
 class _IdleWorker:
     """Worker that stays `processing`; `wait_for_close` returns only on a close."""
 
-    def status(self, session: Session) -> str:  # noqa: ARG002
+    def status(self, session: Session) -> str:
         return STATUS_PROCESSING
 
-    def exit_code(self, session: Session) -> int | None:  # noqa: ARG002
+    def exit_code(self, session: Session) -> int | None:
         return None
 
-    def stderr_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stderr_tail(self, session: Session) -> tuple[str, ...]:
         return ()
 
-    def stdout_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stdout_tail(self, session: Session) -> tuple[str, ...]:
         return ()
 
-    def activity(self, session: Session) -> tuple[int, str | None]:  # noqa: ARG002
+    def activity(self, session: Session) -> tuple[int, str | None]:
         return (0, None)
 
 
@@ -204,7 +204,7 @@ def test_wait_for_close_survives_transient_oserror(
     calls = 0
     closed = CloseSnapshot(outcome=Outcome.CLOSED, commit_sha="abc", summary="done")
 
-    def flaky_inspect(*args: object, **kwargs: object) -> CloseSnapshot | None:  # noqa: ARG001
+    def flaky_inspect(*args: object, **kwargs: object) -> CloseSnapshot | None:
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -234,7 +234,7 @@ def test_wait_for_close_survives_transient_git_unreadable(
     calls = 0
     closed = CloseSnapshot(outcome=Outcome.CLOSED, commit_sha="abc", summary="done")
 
-    def flaky_inspect(*args: object, **kwargs: object) -> CloseSnapshot | None:  # noqa: ARG001
+    def flaky_inspect(*args: object, **kwargs: object) -> CloseSnapshot | None:
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -263,7 +263,7 @@ class _StatusWorker(_IdleWorker):
     def __init__(self, state: str) -> None:
         self.state = state
 
-    def status(self, session: Session) -> str:  # noqa: ARG002
+    def status(self, session: Session) -> str:
         return self.state
 
 
@@ -279,7 +279,7 @@ def test_wait_for_close_exited_keeps_a_last_action_close(
     calls = 0
     closed = CloseSnapshot(outcome=Outcome.CLOSED, commit_sha="abc", summary="done")
 
-    def late_inspect(*args: object, **kwargs: object) -> CloseSnapshot | None:  # noqa: ARG001
+    def late_inspect(*args: object, **kwargs: object) -> CloseSnapshot | None:
         nonlocal calls
         calls += 1
         return closed if calls == 2 else None
@@ -474,7 +474,7 @@ class _ActiveWorker(_IdleWorker):
     def __init__(self, activity: tuple[int, str | None]) -> None:
         self._activity = activity
 
-    def activity(self, session: Session) -> tuple[int, str | None]:  # noqa: ARG002
+    def activity(self, session: Session) -> tuple[int, str | None]:
         return self._activity
 
 
@@ -738,7 +738,7 @@ def test_settle_worker_returns_when_status_raises(tmp_path: Path) -> None:
     """A worker that cannot be polled is not a reason to abort a successful close."""
 
     class _Unpollable(_BusyWorker):
-        def status(self, session: Session) -> str:  # noqa: ARG002
+        def status(self, session: Session) -> str:
             raise WorkerError("terminal is gone")
 
     worker = _Unpollable(lambda: None, busy_polls=0)
@@ -842,7 +842,7 @@ def test_usage_limit_repick_reads_past_a_multiline_json_refusal(
     """CBN-282: Grok's 402 is multi-line JSON whose last line is a bare `}`.
 
     Verbatim shape from a fleet repo's FE-104 (2026-10-06). The allow-list puts grok
-    first (the default order is codex > claude > grok), so the re-pick falls to claude_code.
+    first, so the re-pick falls to claude_code.
     """
     repo = _git_repo(tmp_path, OPEN_PLAN)
     store = Store(caobunga_home)

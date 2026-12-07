@@ -333,10 +333,10 @@ class _StuckWorker(_BusyWorker):
         self._stderr_line = stderr_line
         self._stdout_line = stdout_line
 
-    def stderr_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stderr_tail(self, session: Session) -> tuple[str, ...]:
         return _tail(self._stderr_line)
 
-    def stdout_tail(self, session: Session) -> tuple[str, ...]:  # noqa: ARG002
+    def stdout_tail(self, session: Session) -> tuple[str, ...]:
         return _tail(self._stdout_line)
 
 
@@ -547,11 +547,11 @@ class _ErroringWorker(_BusyWorker):
         super().__init__(lambda: None, busy_polls=0)
         self._code = code
 
-    def status(self, session: Session) -> str:  # noqa: ARG002
+    def status(self, session: Session) -> str:
         self.polls += 1
         return STATUS_ERROR
 
-    def exit_code(self, session: Session) -> int | None:  # noqa: ARG002
+    def exit_code(self, session: Session) -> int | None:
         return self._code
 
 

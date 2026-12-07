@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import NoReturn
 
 from caobunga import landing
 from caobunga.bootstrap import refuse_unready, run_bootstrap
@@ -31,6 +32,7 @@ from caobunga.errors import (
     NoTaskError,
     ReceiptUnwritten,
     ReportError,
+    RunInterrupted,
     Unlaunchable,
     UserError,
 )
@@ -51,6 +53,7 @@ from caobunga.launch import (
     attribution,
     launch_posture,
     launch_until_close,
+    preflight_pick,
     retire_session,
     shutdown_session,
 )
@@ -73,12 +76,13 @@ from caobunga.presence import tree_state
 from caobunga.recovery import cleanup_recovery
 from caobunga.retained import drain_retained, report_retained
 from caobunga.run_echo import (
+    baseline_refusal_message,
+    baseline_unsettled_message,
     denial_codes,
     echo_eligibility,
     echo_observe,
     echo_unparsed,
     no_task_message,
-    non_green_verbs,
     outcome_exit_detail,
     run_tally,
     suite_exit_detail,
@@ -95,6 +99,8 @@ from caobunga.worktree import start as start_worktree
 
 ENV_TIMEOUT = "CAOBUNGA_RUN_TIMEOUT"
 DEFAULT_TIMEOUT = 7200.0
+# In-place re-measures after a `HEAD` move during the baseline before refusing (CBN-512).
+BASELINE_REMEASURE_CAP = 3
 
 
 def run_timeout() -> float:
@@ -139,6 +145,9 @@ def execute_run(
         grace=grace,
     )
     _, last, error = _drive_invocation(project_id, store, deps)
+    if isinstance(error, KeyboardInterrupt) and last is not None:
+        # The CLI dumps the last record an interrupted run wrote (CBN-502).
+        raise RunInterrupted(last) from error
     if error is not None:
         raise error
     return last
@@ -299,7 +308,7 @@ def _drive_invocation(
             # `last` alone hides what the drain's earlier tasks did (CBN-295).
             ran = f"; ran {len(trace.runs)}: {run_tally(trace.runs)}" if len(trace.runs) > 1 else ""
             echo(
-                f"invocation: {result.status.value} — {result.stop_reason}{cause}{ran}; "
+                f"invocation: {result.status.value} — stop={result.stop_reason}{cause}{ran}; "
                 f"successful={str(result.successful).lower()}"
             )
             echo(f"invocation-record: {store.invocation_file(result.receipt_id)}")
@@ -403,21 +412,21 @@ def _execute_run(
                 root, unattended=unattended_pick, drain=drain_pick, retained=retained
             )
             candidate = read.candidate
-            if first:
+            # A re-pick (CBN-512) keeps the invocation's first pins: the commit
+            # that moved HEAD during the baseline may be a suite's, not the operator's.
+            repick = trace.baseline_moves > 0
+            if first and not repick:
                 pinned = _marked_ids(read, retained)
-            trace.saw_read(read, pinned, first=first)
+            trace.saw_read(read, pinned, first=first and not repick)
             trace.checkpoint()
             if unattended_pick:
                 echo_eligibility(read, echo)
                 echo_unparsed(read, echo)
-            stop = _pre_dispatch_stop(project_id, read, pinned, first=first)
+            stop = _pre_dispatch_stop(project_id, read, pinned, first=first, repick=repick)
             if stop is not None:
-                assert last is not None  # noqa: S101
-                _record_pre_stop(trace, stop, candidate)
-                _echo_drain_exit(*stop, echo)
-                return last
+                return _pre_dispatch_exit(project_id, trace, stop, candidate, last, echo)
             assert candidate is not None  # noqa: S101 — `_pre_dispatch_stop` stops on None
-            written = _run_gated(
+            written = _dispatch(
                 store,
                 record,
                 candidate,
@@ -428,13 +437,16 @@ def _execute_run(
                 # marked set beside it.
                 baseline=[task.task_id for task in read.tasks],
                 invocation=invocation,
-                measure_baseline=first,
+                # A re-pick (CBN-512) measures its baseline as the first does.
+                measure_baseline=first or repick,
                 deps=deps,
                 trace=trace,
                 retained=retained,
             )
-            if deps.on_run is not None:
-                deps.on_run(written)
+            if written is None:
+                # Nothing launched: read and pick again from the moved HEAD, with
+                # the same `first` (CBN-512).
+                continue
             last = written
             first = False
             if record.tier is ExecutionTier.GATED:
@@ -495,6 +507,26 @@ def _read_project_or_stop(
         raise UserError(f"cannot read the Flaitron project at {root}: {exc}") from exc
 
 
+def _pre_dispatch_exit(
+    project_id: str,
+    trace: InvocationTrace,
+    stop: tuple[StopReason, str],
+    candidate: NextTask | None,
+    last: RunRecord | None,
+    echo: Callable[[str], None] | None,
+) -> RunRecord:
+    """Record and echo a pre-dispatch stop; with no record yet, refuse instead.
+
+    Only a first-dispatch re-pick onto an unpinned row (CBN-512) stops before
+    any record: nothing ran, so it is a refusal, not a drain exit.
+    """
+    _record_pre_stop(trace, stop, candidate)
+    _echo_drain_exit(*stop, echo)
+    if last is None:
+        raise UserError(f"{project_id}: invocation finished — no worker ran. {stop[1]}")
+    return last
+
+
 def _record_pre_stop(
     trace: InvocationTrace, stop: tuple[StopReason, str], candidate: NextTask | None
 ) -> None:
@@ -512,7 +544,7 @@ def _record_gated_stop(trace: InvocationTrace, stop: tuple[StopReason, str] | No
     if stop is not None:
         trace.result.status = InvocationStatus.INCOMPLETE
         # A committed run's summary is already in the `run:` dump (CBN-302).
-        if trace.last is not None and stop[0] == "outcome" and not trace.last.commit_sha:
+        if trace.last is not None and stop[0] is StopReason.OUTCOME and not trace.last.commit_sha:
             trace.result.detail += f" — {trace.last.summary}"
 
 
@@ -659,15 +691,26 @@ def _refuse_if_red_baseline(
     recorded verdict could stand in for this run; ~90 s of suite is the price
     of not spending a worker session on it.
 
-    Once per invocation, before the first dispatch: a drain's later dispatches
-    start from a tree the post-close suite already measured green, or the drain
-    would have stopped. Same verbs, same runner, same `suite_stops` threshold
-    as that post-close gate, so `timeout` and `refused` refuse too. Like the
-    dirty-tree refusal it writes no task record and exits 2, which `fleet`
-    folds as that repo's `refused` without touching another repo's run — except
-    a missing `just`, which is the machine's state and exits 5.
+    Before the first dispatch, and before a later one whose start `HEAD` is not
+    the one a suite last measured green (`trace.green_sha`): a drain continues
+    only on a green post-close suite, but a park's commit or one the worker
+    stacked during that suite moves `HEAD` off it (CBN-507). Same verbs, same
+    runner, same `suite_stops` threshold as that post-close gate, so `timeout`
+    and `refused` refuse too. Like the dirty-tree refusal it writes no task
+    record and exits 2, which `fleet` folds as that repo's `refused` without
+    touching another repo's run — except a missing `just`, which is the
+    machine's state and exits 5.
+
+    The measure carries the post-close `progress:` heartbeat, staged `baseline`
+    then `baseline {verb}` (CBN-470). Elapsed starts here, not at the close wait.
     """
-    measured = measure_suite(root, store, deps)
+    with SuiteHeartbeat(deps.echo, time.monotonic()) as beat:
+        beat.stage = "baseline"
+
+        def on_verb(verb: str) -> None:
+            beat.stage = f"baseline {verb}"
+
+        measured = measure_suite(root, store, deps, on_verb=on_verb)
     if deps.echo is not None:
         deps.echo(echo_line(measured.suite, label="baseline"))
     verdict = measured.suite.verdict
@@ -676,6 +719,8 @@ def _refuse_if_red_baseline(
     try:
         log = store.save_suite(record.id, invocation, f"{candidate.task_id}-baseline", measured.log)
     except OSError as exc:
+        # Mid-drain this still names the previous record's green log (CBN-510).
+        trace.result.suite_log = None
         where = f"suite log not saved: {exc}"
     else:
         trace.result.suite_log = str(log)
@@ -693,9 +738,9 @@ def _refuse_if_red_baseline(
             f"install just, then re-run. {where}"
         )
     raise UserError(
-        f"{record.id}: the suite baseline is {verdict.value} on the clean tree before "
-        f"launch ({non_green_verbs(measured.suite)}); not dispatching {candidate.task_id} "
-        f"onto a failure it did not cause — fix it to green, then re-run. {where}"
+        baseline_refusal_message(
+            record.id, candidate.task_id, measured.suite, where, after=trace.last
+        )
     )
 
 
@@ -757,18 +802,25 @@ def _echo_drain_exit(reason: StopReason, detail: str, echo: Callable[[str], None
 
 
 def _pre_dispatch_stop(
-    project_id: str, read: ProjectRead, pinned: frozenset[str], *, first: bool
+    project_id: str,
+    read: ProjectRead,
+    pinned: frozenset[str],
+    *,
+    first: bool,
+    repick: bool = False,
 ) -> tuple[StopReason, str] | None:
     """The drain exit this read ends on before dispatch, or None to dispatch.
 
     An empty first read is not a drain exit but exit 3, so it raises instead.
+    A re-pick after a `HEAD` move during the baseline (CBN-512) holds even the
+    first dispatch to the first read's pins.
     """
     candidate = read.candidate
     if candidate is None:
         if first:
             raise NoTaskError(no_task_message(project_id, read.denied, read.coverage.unparsed_rows))
         return _no_candidate_exit(read)
-    if not first and candidate.task_id not in pinned:
+    if (repick or not first) and candidate.task_id not in pinned:
         # Marked after this drain's first read (CBN-246). The worker that
         # just closed wrote this PLAN, so dispatching here would let a
         # worker arm rows for itself; the operator's re-run dispatches it.
@@ -1033,6 +1085,27 @@ def _settle_isolated(
     return snap, suite_log
 
 
+def _note_green_in_place(
+    root: Path, snap: CloseSnapshot, measured_head: str | None, trace: InvocationTrace
+) -> None:
+    """Record an in-place green suite's HEAD as measured, if the worker left it there (CBN-507).
+
+    Read after the worker is retired, so the HEAD is final. A commit it stacked
+    or amended during the suite (CBN-356) leaves `green_sha` behind, and the
+    next dispatch re-measures its baseline rather than trusting this verdict.
+    """
+    if measured_head is None or snap.suite is None:
+        return
+    if snap.suite.verdict is not SuiteVerdict.GREEN:
+        return
+    try:
+        final = git_head(root)
+    except GitUnreadable:
+        return
+    if final == measured_head:
+        trace.green_sha = measured_head
+
+
 def _remeasure(
     context: WorktreeContext, store: Store, deps: RunDeps, started: float | None
 ) -> SuiteRun:
@@ -1115,8 +1188,8 @@ def _ready_dispatch(
     measure_baseline: bool,
     deps: RunDeps,
     trace: InvocationTrace,
-) -> tuple[Path, str, WorktreeContext | None]:
-    """Readiness before launch: `(root to run in, start_sha, worktree or None)`.
+) -> tuple[Path, str, WorktreeContext | None, list[ProviderUsage]]:
+    """Readiness before launch: `(root to run in, start_sha, worktree or None, usage)`.
 
     An isolated record runs in its own `wt-<ID>` worktree (CBN-EPIC-450.4):
     the returned root is then its execution root, used for everything after,
@@ -1124,19 +1197,23 @@ def _ready_dispatch(
     """
     root = Path(record.path)
     start_sha = _ready_head(store, record, root, candidate, deps, trace)
+    # Before any worktree or suite (CBN-513): a refusal past `start_worktree`
+    # retains `wt-<ID>`, which then denies the row as an orphan.
+    usage = preflight_pick(record, candidate, deps, trace)
     context: WorktreeContext | None = None
     if record.isolate:
         context = _ready_worktree(
             store, record, candidate, start_sha, invocation=invocation, deps=deps, trace=trace
         )
         root = context.execution_root
-        if not measure_baseline and start_sha != trace.green_sha:
-            # Main moved since a suite last measured it (an operator commit
-            # during a park, CBN-EPIC-450.5), so the tree this dispatch starts
-            # from is unmeasured.
-            measure_baseline = True
-            if deps.echo is not None:
-                deps.echo(f"baseline: main moved to {start_sha[:12]} since its last green suite")
+    if not measure_baseline and start_sha != trace.green_sha:
+        # HEAD moved since a suite last measured it — an operator commit during a
+        # park (CBN-EPIC-450.5), or in place a park's commit or one the worker
+        # stacked during its own suite (CBN-507) — so this start tree is unmeasured.
+        measure_baseline = True
+        if deps.echo is not None:
+            moved = "main" if context is not None else "HEAD"
+            deps.echo(f"baseline: {moved} moved to {start_sha[:12]} since its last green suite")
 
     # Readiness, second half (CBN-420): after the dirty-tree gate, so the suite
     # measures a clean tree and dirt refuses for its own, more specific reason.
@@ -1148,13 +1225,101 @@ def _ready_dispatch(
         # The suite took minutes: an operator commit may have moved HEAD, or the
         # suite's own output dirtied the tree. The close diffs against `start_sha`.
         # A worktree's `start_sha` is its base, fixed; main moving is a landing check.
-        if context is None:
-            start_sha = _ready_head(store, record, root, candidate, deps, trace)
-        else:
+        if context is not None:
             trace.result.stop_reason = StopReason.WORKTREE
             _refuse_baseline_dirt(context)
-            trace.green_sha = start_sha
-    return root, start_sha, context
+        else:
+            measured = start_sha
+            start_sha = _ready_head(store, record, root, candidate, deps, trace)
+            if start_sha != measured:
+                _head_moved_during_baseline(record, candidate, start_sha, deps, trace)
+        trace.green_sha = start_sha
+    trace.baseline_moves = 0
+    return root, start_sha, context, usage
+
+
+class _HeadMoved(Exception):
+    """In place, `HEAD` moved during a green baseline: re-read the PLAN and re-pick (CBN-512)."""
+
+
+def _head_moved_during_baseline(
+    record: RegistryRecord,
+    candidate: NextTask,
+    head: str,
+    deps: RunDeps,
+    trace: InvocationTrace,
+) -> NoReturn:
+    """No suite measured the moved `HEAD`, and its commit may have changed the pick.
+
+    Re-pick and re-measure (CBN-510, CBN-512) up to `BASELINE_REMEASURE_CAP`
+    times per dispatch, then refuse: a suite that commits on every run, or a
+    steady committer, would otherwise hold the run lock until interrupted.
+    """
+    trace.baseline_moves += 1
+    if trace.baseline_moves > BASELINE_REMEASURE_CAP:
+        trace.result.stop_reason = StopReason.BASELINE  # `_ready_head` left `dirty-tree`
+        # Mid-drain this still names the previous record's green log.
+        trace.result.suite_log = None
+        if deps.echo is not None and candidate.eligibility_reason is not None:
+            deps.echo(
+                f"eligibility: {candidate.task_id} allow withdrawn: baseline-unsettled "
+                "— not launching"
+            )
+        raise UserError(
+            baseline_unsettled_message(
+                record.id, candidate.task_id, trace.baseline_moves, head, after=trace.last
+            )
+        )
+    if deps.echo is not None:
+        deps.echo(
+            f"baseline: HEAD moved to {head[:12]} during the baseline; "
+            "re-reading the PLAN and re-measuring"
+        )
+    raise _HeadMoved
+
+
+def _dispatch(
+    store: Store,
+    record: RegistryRecord,
+    candidate: NextTask,
+    *,
+    marked: list[str],
+    baseline: list[str],
+    invocation: str,
+    measure_baseline: bool,
+    deps: RunDeps,
+    trace: InvocationTrace,
+    retained: frozenset[str],
+) -> RunRecord | None:
+    """`_run_gated`, then `deps.on_run`; None when `HEAD` moved during the baseline (CBN-512).
+
+    `_run_gated` stamps the pick on the receipt before readiness, so an aborted
+    pick restores what it overwrote: a re-pick that then stops names no task
+    that never ran, and keeps the previous record's escalation.
+    """
+    result = trace.result
+    kept = (result.task_id, result.escalation_reason, result.provider, result.model)
+    unlanded, start_sha = trace.unlanded, trace.start_sha
+    try:
+        written = _run_gated(
+            store,
+            record,
+            candidate,
+            marked=marked,
+            baseline=baseline,
+            invocation=invocation,
+            measure_baseline=measure_baseline,
+            deps=deps,
+            trace=trace,
+            retained=retained,
+        )
+    except _HeadMoved:
+        result.task_id, result.escalation_reason, result.provider, result.model = kept
+        trace.unlanded, trace.start_sha = unlanded, start_sha
+        return None
+    if deps.on_run is not None:
+        deps.on_run(written)
+    return written
 
 
 def _run_gated(
@@ -1180,7 +1345,7 @@ def _run_gated(
     trace.result.provider = record.provider
     trace.result.model = record.model
     trace.unlanded = None
-    root, start_sha, context = _ready_dispatch(
+    root, start_sha, context, usage = _ready_dispatch(
         store,
         record,
         candidate,
@@ -1215,6 +1380,7 @@ def _run_gated(
             start_sha=start_sha,
             log_path=log_path,
             baseline=baseline,
+            usage=usage,
             deps=deps,
             trace=trace,
         )
@@ -1254,6 +1420,8 @@ def _run_gated(
                 retained=posture.retained,
             )
             snap = refresh_tree(snap, root, candidate.task_id, baseline=baseline, since=start_sha)
+            if context is None:
+                _note_green_in_place(root, snap, measured_head, trace)
         snap = _flag_registry_change(snap, registry_before, store.registry_digest())
         if context is not None:
             snap, suite_log = _settle_isolated(

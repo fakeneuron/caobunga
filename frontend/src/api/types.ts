@@ -334,6 +334,8 @@ export type RunRecord = {
   follow_ups?: string[] | null;
   /** PLAN rows filed while this run was in flight. Absent when none, or unmeasured. */
   new_rows?: NewRow[] | null;
+  /** The worker note's Final Summary `unattended-candidates:` value, verbatim. Report-only; absent when the note wrote none. */
+  unattended_candidates?: string | null;
   /** The `[unattended]`-marked set this run's pre-flight read saw. Absent when none, or unmeasured. */
   marked_tasks?: string[] | null;
   /** Where this run's worker stdout/stderr was teed. A path, never contents. */

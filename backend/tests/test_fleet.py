@@ -57,7 +57,7 @@ def test_pool_never_exceeds_jobs() -> None:
     peak = 0
     lock = threading.Lock()
 
-    def spawn(slug: str, on_line: Callable[[str], None]) -> int:  # noqa: ARG001
+    def spawn(slug: str, on_line: Callable[[str], None]) -> int:
         nonlocal alive, peak
         with lock:
             alive += 1
@@ -83,7 +83,7 @@ def test_one_failure_never_halts_the_others() -> None:
 
 
 def test_a_raising_leg_still_gets_a_receipt_row() -> None:
-    def spawn(slug: str, on_line: Callable[[str], None]) -> int:  # noqa: ARG001
+    def spawn(slug: str, on_line: Callable[[str], None]) -> int:
         if slug == "a":
             raise RuntimeError("boom")
         return 0
@@ -101,7 +101,7 @@ def test_interrupt_cancels_queued_slugs() -> None:
     """Ctrl-C must never spawn the slugs still waiting for a pool slot."""
     spawned: list[str] = []
 
-    def spawn(slug: str, on_line: Callable[[str], None]) -> int:  # noqa: ARG001
+    def spawn(slug: str, on_line: Callable[[str], None]) -> int:
         spawned.append(slug)
         if slug == "a":
             raise KeyboardInterrupt
@@ -135,6 +135,16 @@ def test_unlaunchable_child_is_named_not_skipped() -> None:
     leg = FleetLeg(slug="app", exit_code=5, seconds=0.0)
     assert leg.meaning == "unlaunchable"
     assert fleet_exit([leg]) == 4
+
+
+def test_interrupted_child_is_named_and_fails_the_fleet() -> None:
+    """CBN-501: a child's clean interrupt (CBN-500) exits 130 on purpose, not `unexpected`."""
+    leg = FleetLeg(slug="app", exit_code=130, seconds=0.0)
+    assert leg.meaning == "interrupted"
+    assert fleet_exit([leg]) == 4
+    legs = run_fleet(["a", "b"], 1, echo=lambda _: None, spawn=_scripted({"a": 130, "b": 0}))
+    assert [(leg.exit_code, leg.meaning) for leg in legs] == [(130, "interrupted"), (0, "ok")]
+    assert fleet_exit(legs) == 4
 
 
 def _receipt_line(
@@ -221,7 +231,16 @@ def test_a_multi_line_park_prose_stays_one_handoff_line() -> None:
             0,
         ),
         (2, [(InvocationStatus.REFUSED, "dirty-tree")], "refused", 0),
-        (3, [(InvocationStatus.INCOMPLETE, "denied")], "nothing eligible", 0),
+        (3, [(InvocationStatus.INCOMPLETE, "denied")], "incomplete (denied)", 4),
+        (3, [(InvocationStatus.EMPTY, "empty")], "nothing eligible", 0),
+        (3, [(InvocationStatus.EMPTY, "denied")], "nothing eligible", 0),
+        (3, [], "nothing eligible", 0),
+        (
+            3,
+            [(InvocationStatus.INCOMPLETE, "denied"), (InvocationStatus.EMPTY, "empty")],
+            "nothing eligible",
+            0,
+        ),
     ],
 )
 def test_an_exit_zero_leg_answers_to_its_receipt(
@@ -231,7 +250,14 @@ def test_an_exit_zero_leg_answers_to_its_receipt(
     meaning: str,
     fleet_code: int,
 ) -> None:
-    """CBN-372: exit 0 over a park or a red suite is not `ok`; 2 and 3 stay skips."""
+    """Exit 0 over a park or a red suite is not `ok` (CBN-372).
+
+    Exit 3 over an unsuccessful receipt is not `nothing eligible` (CBN-468).
+    A successful exit-3 receipt stays a skip, including `empty` with stop reason
+    `denied` (unmarked denials; `successful` is true). An absent line does too,
+    and so does exit 2.
+    The last receipt line wins, as it does on exit 0.
+    """
     store = Store(caobunga_home)
     lines = [_receipt_line(store, status, reason) for status, reason in receipts]
     (leg,) = run_fleet(
@@ -249,17 +275,22 @@ def test_an_exit_zero_leg_answers_to_its_receipt(
         ("not/an id.yaml", None),
     ],
 )
+@pytest.mark.parametrize("code", [0, 3])
 def test_an_unreadable_receipt_is_not_success(
-    caobunga_home: Path, name: str, body: str | None
+    caobunga_home: Path, name: str, body: str | None, code: int
 ) -> None:
-    """The receipt is read from this home by id; one that will not load fails the leg."""
+    """The receipt is read from this home by id; one that will not load fails the leg.
+
+    Exit 0 (CBN-372) and exit 3 (CBN-468) share that bias. An unreadable receipt
+    is not evidence of an empty queue.
+    """
     path = caobunga_home / "invocations" / name
     if body is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(body, encoding="utf-8")
     line = f"{RECEIPT_PREFIX}{path}"
     (leg,) = run_fleet(
-        ["app"], 1, echo=lambda _: None, spawn=_scripted({"app": 0}, {"app": [line]})
+        ["app"], 1, echo=lambda _: None, spawn=_scripted({"app": code}, {"app": [line]})
     )
     assert leg.meaning == "receipt unreadable"
     assert fleet_exit([leg]) == 4
@@ -316,11 +347,11 @@ def test_spawn_run_drives_the_real_cli(caobunga_home: Path) -> None:
     assert Store(caobunga_home).load_invocation(stem).legacy_exit_code == 2
 
 
-def test_spawn_run_keeps_draining_when_the_sink_breaks(caobunga_home: Path) -> None:  # noqa: ARG001
+def test_spawn_run_keeps_draining_when_the_sink_breaks(caobunga_home: Path) -> None:
     """A closed pipe on our side must not orphan the child mid-drain."""
     calls = 0
 
-    def broken(line: str) -> None:  # noqa: ARG001
+    def broken(line: str) -> None:
         nonlocal calls
         calls += 1
         raise BrokenPipeError
@@ -330,7 +361,7 @@ def test_spawn_run_keeps_draining_when_the_sink_breaks(caobunga_home: Path) -> N
 
 
 def test_spawn_run_reports_a_child_that_cannot_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    def refuse(*args: object, **kwargs: object) -> None:  # noqa: ARG001
+    def refuse(*args: object, **kwargs: object) -> None:
         raise FileNotFoundError("no python")
 
     monkeypatch.setattr(fleet_module.subprocess, "Popen", refuse)
@@ -360,7 +391,7 @@ def test_spawn_run_reaps_the_child_when_reading_its_output_raises(
         def close(self) -> None:
             self._pipe.close()  # type: ignore[attr-defined]
 
-    def popen(*args: object, **kwargs: object) -> subprocess.Popen[str]:  # noqa: ARG001
+    def popen(*args: object, **kwargs: object) -> subprocess.Popen[str]:
         # A child that would run forever, never writing: only a kill ends it.
         proc = real_popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
@@ -403,15 +434,18 @@ print(f"terms {terms}", flush=True)
 """
 
 
-@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM])
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP, signal.SIGTERM])
 def test_hangup_forwards_once_to_running_children_and_waits(
     monkeypatch: pytest.MonkeyPatch, signum: signal.Signals
 ) -> None:
-    """CBN-430: the fleet stops its children once, waits, then lets the interrupt out."""
+    """CBN-430/CBN-508: the fleet stops its children once, waits, then lets the interrupt out.
+
+    The signal goes to the fleet's pid alone, as from `kill`, never to the child.
+    """
     real_popen = subprocess.Popen
     spawned: list[subprocess.Popen[str]] = []
 
-    def popen(*args: object, **kwargs: object) -> subprocess.Popen[str]:  # noqa: ARG001
+    def popen(*args: object, **kwargs: object) -> subprocess.Popen[str]:
         proc = real_popen(
             [sys.executable, "-c", _COUNTING_CHILD],
             stdin=subprocess.DEVNULL,
@@ -421,7 +455,7 @@ def test_hangup_forwards_once_to_running_children_and_waits(
         spawned.append(proc)
         return proc
 
-    def hang_up(slug: str, on_line: Callable[[str], None]) -> int:  # noqa: ARG001
+    def hang_up(slug: str, on_line: Callable[[str], None]) -> int:
         def seen(line: str) -> None:
             lines.append(line)
             if line == "ready":
@@ -471,6 +505,19 @@ def test_a_repeat_hangup_is_absorbed_not_forwarded(monkeypatch: pytest.MonkeyPat
     assert not fleet_module._children.stopping
 
 
+def test_a_repeat_sigint_escapes_the_wait_without_reforwarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CBN-508: ^C stays the way out of the cancel-and-wait."""
+    stops: list[None] = []
+    monkeypatch.setattr(fleet_module._children, "stop", lambda: stops.append(None))
+    with pytest.raises(KeyboardInterrupt), fleet_module._hangup_guard():
+        fleet_module._children.stopping = True  # the first signal's work
+        os.kill(os.getpid(), signal.SIGINT)
+    assert stops == []
+    assert not fleet_module._children.stopping
+
+
 def test_hangup_guard_leaves_handlers_alone_off_the_main_thread() -> None:
     before = signal.getsignal(signal.SIGTERM)
     seen: list[object] = []
@@ -485,14 +532,15 @@ def test_hangup_guard_leaves_handlers_alone_off_the_main_thread() -> None:
     assert seen == [before]
 
 
-def test_hangup_guard_keeps_an_inherited_sig_ign() -> None:
-    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_hangup_guard_keeps_an_inherited_sig_ign(signum: signal.Signals) -> None:
+    previous = signal.signal(signum, signal.SIG_IGN)
     try:
         with fleet_module._hangup_guard():
-            assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
-        assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+            assert signal.getsignal(signum) is signal.SIG_IGN
+        assert signal.getsignal(signum) is signal.SIG_IGN
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        signal.signal(signum, previous)
 
 
 def _register(store: Store, slug: str, path: Path, *, enabled: bool = True) -> None:
@@ -557,6 +605,29 @@ def test_cli_fleet_all_skips_exit_zero(
     assert "1 refused" in result.output
 
 
+def test_cli_fleet_names_an_incomplete_exit_3_and_fails(
+    caobunga_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CBN-468: exit 3 over an incomplete denied scope is not `nothing eligible`."""
+    store = Store(caobunga_home)
+    _register(store, "alpha", tmp_path / "alpha")
+    line = _receipt_line(store, InvocationStatus.INCOMPLETE, "denied")
+    real_run_fleet = run_fleet
+    monkeypatch.setattr(
+        cli_module,
+        "run_fleet",
+        lambda slugs, jobs, *, echo: real_run_fleet(
+            slugs, jobs, echo=echo, spawn=_scripted({"alpha": 3}, {"alpha": [line]})
+        ),
+    )
+    result = CliRunner().invoke(cli, ["fleet"])
+    assert result.exit_code == 4, result.output
+    assert f"[alpha] {line}" in result.output
+    assert "incomplete (denied)" in result.output
+    assert "nothing eligible" not in result.output
+    assert "fleet: 1 incomplete (denied)" in result.output
+
+
 def test_cli_fleet_names_a_parked_leg_and_fails(
     caobunga_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -578,15 +649,41 @@ def test_cli_fleet_names_a_parked_leg_and_fails(
     assert "fleet: 1 incomplete (outcome)" in result.output
 
 
-def test_cli_fleet_with_no_enabled_projects(caobunga_home: Path) -> None:  # noqa: ARG001
+def test_cli_fleet_with_no_enabled_projects(caobunga_home: Path) -> None:
     result = CliRunner().invoke(cli, ["fleet"])
     assert result.exit_code == 0, result.output
     assert "fleet: no enabled projects" in result.output
 
 
-def test_cli_fleet_rejects_zero_jobs(caobunga_home: Path) -> None:  # noqa: ARG001
+def test_cli_fleet_rejects_zero_jobs(caobunga_home: Path) -> None:
     result = CliRunner().invoke(cli, ["fleet", "--jobs", "0"])
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_cli_fleet_compacts_denials_without_changing_children_or_fold(
+    caobunga_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verbose: bool
+) -> None:
+    _register(Store(caobunga_home), "app", tmp_path / "app")
+    receipt = _receipt_line(Store(caobunga_home), InvocationStatus.EMPTY, "denied")
+    denial = "eligibility: APP-1 deny: unmarked — no marker"
+    real_run_fleet = run_fleet
+    monkeypatch.setattr(
+        cli_module,
+        "run_fleet",
+        lambda slugs, jobs, *, echo: real_run_fleet(
+            slugs,
+            jobs,
+            echo=echo,
+            spawn=_scripted({"app": 3}, {"app": [denial, receipt]}),
+        ),
+    )
+    result = CliRunner().invoke(cli, ["fleet", *(["--verbose"] if verbose else [])])
+    assert result.exit_code == 0, result.output
+    assert (f"[app] {denial}" in result.output) == verbose
+    assert f"[app] {receipt}" in result.output
+    assert "fleet: 1 nothing eligible" in result.output
+    assert "tier: proceed-on-green" not in result.output  # no invented tier
 
 
 def test_two_ids_at_one_repo_never_run_side_by_side(caobunga_home: Path, tmp_path: Path) -> None:

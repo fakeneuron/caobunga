@@ -148,10 +148,11 @@ def park_hold(root: Path, start_sha: str) -> str | None:
     Clean means two things. The tree is empty: the worker committed its parked
     note, which the next worker's own foreign-dirt gate would otherwise refuse
     (CBN-252). And everything since `start_sha` is a workflow path — the PLAN, a
-    tasknote, a sidequest stub — never source: a park runs no suite, and a
-    drain's later dispatches skip the baseline because the last post-close suite
-    measured their tree (CBN-420). Commits are not told apart by author, so an
-    operator's source commit mid-run holds too; the conservative direction.
+    tasknote, a sidequest stub — never source: a park runs no suite. The park's
+    commit moves `HEAD` off the last green suite, so the next dispatch re-runs
+    the baseline (CBN-507); this rule stays as the hold's own guard. Commits are
+    not told apart by author, so an operator's source commit mid-run holds too;
+    the conservative direction.
     """
     try:
         lines = git_porcelain(root)

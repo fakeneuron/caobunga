@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import subprocess
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -12,11 +13,15 @@ import pytest
 from caobunga.models import RegistryRecord
 from caobunga.store import Store
 from caobunga.suite_verbs import (
+    FAILURE_CHARS,
+    MIN_SECTION_CHARS,
     TAIL_CHARS,
     TIMEOUTS,
     VERBS,
+    clip_note,
     probe_fitness,
     run_verb,
+    tail_output,
 )
 
 
@@ -81,7 +86,7 @@ def test_guard_wraps_the_spawn_but_not_a_refusal(
         yield
         events.append("exit")
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         events.append("spawn")
         return 0, "ok\n"
 
@@ -107,7 +112,7 @@ def test_refuses_bad_paths_before_any_subprocess(
     store = Store(tmp_path / "home")
     called = False
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         nonlocal called
         called = True
         return 0, ""
@@ -164,7 +169,7 @@ def test_timeout_is_a_result_not_a_raise(tmp_path: Path, monkeypatch: pytest.Mon
     store, repo = _registered_repo(tmp_path)
     monkeypatch.setattr("caobunga.suite_verbs.shutil.which", lambda _: "/usr/bin/just")
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         raise subprocess.TimeoutExpired(list(argv), timeout, output="partial output\n")
 
     result = run_verb("run_tests", str(repo), store=store, run=run, timeout=5.0)
@@ -180,7 +185,7 @@ def test_output_is_tailed_from_the_front(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr("caobunga.suite_verbs.shutil.which", lambda _: "/usr/bin/just")
     body = "x" * (TAIL_CHARS * 2) + "\nFAILED at the end\n"
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         return 1, body
 
     result = run_verb("run_tests", str(repo), store=store, run=run)
@@ -190,6 +195,99 @@ def test_output_is_tailed_from_the_front(tmp_path: Path, monkeypatch: pytest.Mon
     assert f"(last {TAIL_CHARS} chars; head dropped)" in result.render()
 
 
+_PYTEST_BANNER = "=" * 20 + " FAILURES " + "=" * 20
+_VITEST_BANNER = " ⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯"
+_SECTION_LABEL = f" (failure section + tail, {TAIL_CHARS} chars; dropped spans marked)"
+_PLAIN_LABEL = f" (last {TAIL_CHARS} chars; head dropped)"
+
+
+def _with_report(banner: str, detail: str = "E   the reason") -> str:
+    """Progress dots, a failure banner, then a trailing report longer than the cap."""
+    return (
+        "." * 5_000
+        + f"\n{banner}\nassert 1 == 0\n{detail}\n"
+        + "cov " * (TAIL_CHARS // 2)
+        + "\nFAILED tests/test_x.py::test_y\n"
+    )
+
+
+def _split(out: str) -> tuple[str, int, str]:
+    """A section clip's `(section, dropped count, tail)`."""
+    match = re.search(r"\n\[… (\d+) chars dropped …\]\n", out)
+    assert match is not None
+    return out[: match.start()], int(match.group(1)), out[match.end() :]
+
+
+@pytest.mark.parametrize(
+    "banner",
+    [
+        _PYTEST_BANNER,
+        "=" * 20 + " ERRORS " + "=" * 20,
+        _VITEST_BANNER,
+        " ⎯⎯⎯⎯⎯ Failed Suites 2 ⎯⎯⎯⎯⎯",
+        "⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯",
+        "\x1b[31m" + _PYTEST_BANNER + "\x1b[0m",
+        _PYTEST_BANNER + "\r",
+    ],
+)
+def test_failure_section_survives_a_long_trailing_report(banner: str) -> None:
+    """CBN-477: pytest-cov's table trails FAILURES, so a front-clip alone dropped them."""
+    body = _with_report(banner)
+    out, truncated, section_kept = tail_output(body)
+    assert (truncated, section_kept) == (True, True)
+    assert len(out) <= TAIL_CHARS
+    section, dropped, tail = _split(out)
+    assert section.startswith(banner)
+    assert "E   the reason" in section
+    assert tail.endswith("FAILED tests/test_x.py::test_y\n")
+    # Nothing lost but the marked span and the head before the banner.
+    start = body.index(banner)
+    assert body[start:] == section + body[start + len(section) : len(body) - len(tail)] + tail
+    assert dropped == len(body) - start - len(section) - len(tail)
+    assert clip_note(truncated, section_kept) == _SECTION_LABEL
+
+
+def test_failures_banner_wins_over_an_earlier_errors_block() -> None:
+    errors = "=" * 20 + " ERRORS " + "=" * 20 + "\n" + "e" * (FAILURE_CHARS * 2)
+    body = _with_report(errors + "\n" + _PYTEST_BANNER)
+    out, _, section_kept = tail_output(body)
+    assert section_kept
+    assert out.startswith(_PYTEST_BANNER)
+    assert "E   the reason" in out
+
+
+def test_failure_section_is_capped_at_its_share() -> None:
+    body = _PYTEST_BANNER + "\n" + "E" * (TAIL_CHARS * 2) + "\nEND\n"
+    out, _, _ = tail_output(body)
+    assert len(out) <= TAIL_CHARS
+    section, _, tail = _split(out)
+    assert len(section) == FAILURE_CHARS
+    assert tail.endswith("END\n")
+
+
+@pytest.mark.parametrize(
+    ("gap", "kept"),
+    [(-10, False), (50, False), (MIN_SECTION_CHARS - 1, False), (MIN_SECTION_CHARS, True)],
+)
+def test_banner_near_the_cut_keeps_the_plain_clip(gap: int, kept: bool) -> None:
+    """In the tail already, or too close to the cut to be worth the mark."""
+    banner = _PYTEST_BANNER + "\n"
+    head = "p" * 19_999 + "\n"
+    body = head + banner + "q" * (TAIL_CHARS - len(banner) + gap)
+    assert len(body) - TAIL_CHARS - len(head) == gap  # the banner starts `gap` chars before the cut
+    out, truncated, section_kept = tail_output(body)
+    assert truncated
+    assert section_kept is kept
+    if not kept:
+        assert out == body[-TAIL_CHARS:]
+        assert clip_note(truncated, section_kept) == _PLAIN_LABEL
+
+
+def test_untruncated_output_has_no_clip_note() -> None:
+    assert tail_output("short") == ("short", False, False)
+    assert clip_note(False, False) == ""
+
+
 def test_tree_delta_is_measured_and_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -197,7 +295,7 @@ def test_tree_delta_is_measured_and_reported(
     store, repo = _registered_repo(tmp_path)
     monkeypatch.setattr("caobunga.suite_verbs.shutil.which", lambda _: "/usr/bin/just")
 
-    def dirtying(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def dirtying(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         (cwd / "stray.txt").write_text("oops", encoding="utf-8")
         return 0, "ok\n"
 
@@ -235,7 +333,7 @@ def test_missing_recipe_is_a_refusal_not_a_red(
     store, repo = _registered_repo(tmp_path)
     monkeypatch.setattr("caobunga.suite_verbs.shutil.which", lambda _: "/usr/bin/just")
 
-    def missing(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def missing(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         return 1, f"error: justfile does not contain recipe `{argv[-1]}`\n"
 
     result = run_verb("run_typecheck", str(repo), store=store, run=missing)
@@ -244,7 +342,7 @@ def test_missing_recipe_is_a_refusal_not_a_red(
     assert result.output.startswith("error: justfile does not contain recipe")
     assert result.render() == f"run_typecheck: refused — {result.refused}"
 
-    def other(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def other(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         return 1, "error: Justfile does not contain recipe `_helper`\n"
 
     failed = run_verb("run_typecheck", str(repo), store=store, run=other)
@@ -281,7 +379,7 @@ def test_fitness_refuses_on_a_summary_failure(
     (repo / "justfile").write_text("test:\n    echo hi\n", encoding="utf-8")
     monkeypatch.setattr("caobunga.suite_verbs.shutil.which", lambda _: "/usr/bin/just")
 
-    def broken(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def broken(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         return 1, "error: expected ':', got '='\n"
 
     result = probe_fitness(repo, run=broken)
@@ -298,7 +396,7 @@ def test_fitness_names_missing_recipes_no_check_alias(
     (repo / "justfile").write_text("test:\n    echo hi\n", encoding="utf-8")
     monkeypatch.setattr("caobunga.suite_verbs.shutil.which", lambda _: "/usr/bin/just")
 
-    def summary(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def summary(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         return 0, "test lint check\n"
 
     result = probe_fitness(repo, run=summary)
@@ -319,7 +417,7 @@ def test_fitness_is_fit_when_all_three_recipes_present(
     monkeypatch.setattr("caobunga.suite_verbs.shutil.which", lambda _: "/usr/bin/just")
     seen: list[tuple[str, ...]] = []
 
-    def summary(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def summary(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         seen.append(tuple(argv))
         return 0, "build test lint typecheck deploy\n"
 

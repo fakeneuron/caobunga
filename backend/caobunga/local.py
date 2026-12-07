@@ -33,6 +33,7 @@ from caobunga.recipes import RECIPES, build_argv, no_recipe
 from caobunga.text import normalize_terminal_line
 from caobunga.usage import BINARIES
 from caobunga.worker import (
+    ENV_IN_WORKER,
     STATUS_ERROR,
     STATUS_EXITED,
     STATUS_PROCESSING,
@@ -337,8 +338,11 @@ def _default_spawn(
     # not this one) resolving to the same path (CBN-251). `MallocStackLogging*`
     # keys are dropped so the worker and every hook it spawns do not inherit
     # malloc's "can't turn off" noise from the orchestrator's shell (CBN-379).
+    # `ENV_IN_WORKER` marks the session so a nested `caobunga run` / `fleet` it
+    # shells out to refuses, whatever the recipe (CBN-524).
     env = {k: v for k, v in os.environ.items() if not k.startswith("MallocStackLogging")}
     env[_ENV_HOME] = str(home.absolute())
+    env[ENV_IN_WORKER] = "1"
     try:
         return subprocess.Popen(  # noqa: S603
             list(argv),

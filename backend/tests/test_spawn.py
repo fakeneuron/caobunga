@@ -92,7 +92,7 @@ def test_reap_treats_killpg_eperm_as_group_gone(monkeypatch: pytest.MonkeyPatch)
         start_new_session=True,
     )
 
-    def eperm_killpg(pgid: int, sig: int) -> None:  # noqa: ARG001
+    def eperm_killpg(pgid: int, sig: int) -> None:
         raise PermissionError(1, "Operation not permitted")
 
     monkeypatch.setattr("caobunga.spawn.os.killpg", eperm_killpg)

@@ -5,9 +5,11 @@ ordinary `run` — its own per-repo lock, tier, drain, and exit code — so this
 module dispatches nothing itself and never reads a PLAN. It derives no order
 beyond the registry's, no failure policy (one child's exit never touches
 another), and no resume state: a re-run spawns again and `run`'s own exit 3
-skips a repo with nothing eligible. The one file it opens is the invocation
-receipt an exit-0 child names, because exit 0 alone cannot tell a park or a red
-suite from a finished scope (CBN-372).
+skips a repo with nothing eligible. It opens only the invocation
+receipt a child names; presentation separately reads referenced run records.
+Exit 0 alone cannot tell a park or a
+red suite from a finished scope (CBN-372). Exit 3 alone cannot tell an empty
+queue from an incomplete denied scope (CBN-468).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from caobunga.errors import RECEIPT_UNWRITTEN_PREFIX
+from caobunga.models import InvocationResult
 from caobunga.store import Store
 
 DEFAULT_JOBS = 4
@@ -35,14 +38,17 @@ RECEIPT_PREFIX = "invocation-record: "
 # a refusal (dirty tree, held lock, disabled) or nothing eligible is the repo's
 # state, not a fleet failure. 5 is not: no installed or pickable provider, or an
 # unreadable `git`, is this machine's state and fails the fleet (CBN-EPIC-313.5).
-# Any other code — 1 included — reads as "unexpected". A 0 whose receipt says
-# `successful: false` (a park, a red suite) is not a skip either (CBN-372).
+# 130 is a child's clean interrupt (CBN-500, CBN-501): named, and still not a skip.
+# The label reads the exit code alone; it does not vouch for the receipt.
+# Any other code — 1 included — reads as "unexpected". A 0 or 3 whose receipt
+# says `successful: false` is not a skip either (CBN-372, CBN-468).
 _MEANINGS = {
     0: "ok",
     2: "refused",
     3: "nothing eligible",
     4: "failed",
     5: "unlaunchable",
+    130: "interrupted",
 }
 SKIP_CODES = frozenset({0, 2, 3})
 
@@ -54,9 +60,10 @@ class FleetLeg:
     slug: str
     exit_code: int
     seconds: float
-    # Set on an exit-0 leg whose receipt says it stopped short (CBN-372), or on a
-    # leg that printed it could not write its receipt at all (CBN-442).
+    # Set when an exit-0 or exit-3 leg's receipt says it stopped short (CBN-372,
+    # CBN-468), or when a leg printed that it could not write its receipt (CBN-442).
     stopped_short: str | None = None
+    receipt: InvocationResult | None = None
 
     @property
     def meaning(self) -> str:
@@ -68,16 +75,14 @@ class FleetLeg:
         return self.exit_code in SKIP_CODES and self.stopped_short is None
 
 
-def _receipt_meaning(receipt_path: str) -> str | None:
+def _receipt_meaning(result: InvocationResult | None) -> str | None:
     """`<status> (<stop_reason>)` when the named receipt is unsuccessful, else None.
 
     The receipt is loaded by its id from this home's store, never from the path
     as printed. A receipt that cannot be loaded, for any reason, is not taken as
     success, and the leg keeps its row.
     """
-    try:
-        result = Store().load_invocation(Path(receipt_path).stem)
-    except Exception:  # noqa: BLE001 — every slug gets a receipt row
+    if result is None:
         return "receipt unreadable"
     if result.successful:
         return None
@@ -128,27 +133,31 @@ _children = _Children()
 
 @contextlib.contextmanager
 def _hangup_guard() -> Iterator[None]:
-    """On SIGHUP or SIGTERM, forward SIGTERM to the children, then wait as for ^C (CBN-430).
+    """On SIGINT, SIGHUP or SIGTERM, forward SIGTERM to the children, then wait (CBN-430).
 
-    A closed terminal's SIGHUP usually reaches the children too, since they
+    A terminal's ^C or hangup usually reaches the children too, since they
     share the fleet's process group, but a `kill` of the fleet reaches only it;
-    left to die, it would strand them on a dead pipe. The first signal stops
-    every running child and raises `KeyboardInterrupt` into `run_fleet`'s
-    cancel-and-wait. A repeat is absorbed: raised again, it would escape that
-    wait and leave the children unwatched. ^C stays the way out. Main thread
-    only, never over an inherited `SIG_IGN`, as in `loop._interrupt_guard`.
+    left to die, it would strand them on a dead pipe, and left alive, it would
+    wait out their whole drains. The first signal stops every running child and
+    raises `KeyboardInterrupt` into `run_fleet`'s cancel-and-wait. A repeat
+    SIGHUP or SIGTERM is absorbed: raised again, it would escape that wait and
+    leave the children unwatched. A repeat SIGINT raises without forwarding
+    again, so ^C stays the way out (CBN-508). Main thread only, never over an
+    inherited `SIG_IGN`, as in `loop._interrupt_guard`.
     """
     if threading.current_thread() is not threading.main_thread():
         yield
         return
     caught = [
         sig
-        for sig in (signal.SIGHUP, signal.SIGTERM)
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
         if signal.getsignal(sig) is not signal.SIG_IGN
     ]
 
-    def handler(_signum: int, _frame: object) -> None:
+    def handler(signum: int, _frame: object) -> None:
         if _children.stopping:
+            if signum == signal.SIGINT:
+                raise KeyboardInterrupt
             return
         _children.stop()
         raise KeyboardInterrupt
@@ -158,7 +167,10 @@ def _hangup_guard() -> Iterator[None]:
         yield
     finally:
         for sig, before in previous.items():
-            signal.signal(sig, before if before is not None else signal.SIG_DFL)
+            # `None`: a handler not installed from Python; SIGINT's is the default one.
+            if before is None:
+                before = signal.default_int_handler if sig is signal.SIGINT else signal.SIG_DFL
+            signal.signal(sig, before)
         _children.stopping = False
 
 
@@ -224,12 +236,13 @@ def run_fleet(
 
     `echo` is called from worker threads, one whole line per call; the caller
     makes it thread-safe. Every slug gets a leg: a leg that raises is an
-    `unexpected` (1) row, not a lost receipt. A child that exits 0 is checked
-    against the last receipt it named (CBN-372); one that says it could not
+    `unexpected` (1) row, not a lost receipt. A child that exits 0 or 3 is checked
+    against the last receipt it named (CBN-372, CBN-468); one that says it could not
     write its receipt reads `receipt unwritten (<reason>)` (CBN-442). On Ctrl-C the queued slugs are
-    cancelled — never spawned — and the running children, which got the same
-    SIGINT, are waited for before the interrupt propagates. SIGHUP and SIGTERM
-    do the same after forwarding SIGTERM to the running children (CBN-430).
+    cancelled — never spawned — and the running children are waited for before
+    the interrupt propagates. SIGINT, SIGHUP and SIGTERM all forward SIGTERM to
+    the running children first, so a signal to the fleet alone still reaches
+    them (CBN-430, CBN-508); a second ^C escapes the wait.
     """
 
     def leg(slug: str) -> FleetLeg:
@@ -258,11 +271,23 @@ def run_fleet(
             with suppress(Exception):
                 echo(f"[{slug}] fleet: {exc!r}")
             code = 1
-        short = _receipt_meaning(receipt) if code == 0 and receipt is not None else None
+        # Exit 2 stays on its code: `refused` already says why. A missing line keeps
+        # the exit-code meaning (`observe` names none; a bare exit 3 is an empty queue).
+        result = None
+        if receipt is not None:
+            with suppress(Exception):  # Report reads must never lose a leg.
+                result = Store().load_invocation(Path(receipt).stem)
+        short = _receipt_meaning(result) if code in {0, 3} and receipt is not None else None
         # Only on `ReceiptUnwritten`'s exit 4: a dump that quotes the marker is not one.
         if unwritten is not None and code == 4:
             short = f"receipt unwritten ({unwritten})"
-        return FleetLeg(slug=slug, exit_code=code, seconds=clock() - started, stopped_short=short)
+        return FleetLeg(
+            slug=slug,
+            exit_code=code,
+            seconds=clock() - started,
+            stopped_short=short,
+            receipt=result,
+        )
 
     with _hangup_guard():
         pool = ThreadPoolExecutor(max_workers=jobs)

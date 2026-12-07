@@ -112,28 +112,50 @@ class Store:
         """This project's receipts still at `status: running`, oldest first (CBN-376).
 
         `None` returns every project's, in one scan for the fleet `status` (CBN-421).
+        Rides the shared text walk (CBN-475), reversed to oldest first. Skip-not-fail
+        like `list_runs`: an unreadable receipt is not a reason to stop a run.
+        """
+        found = [
+            result
+            for stem, text in self.invocation_texts_newest_first()
+            if (result := self.running_receipt(stem, text)) is not None
+            and project_id in (None, result.project)
+        ]
+        found.reverse()
+        return found
+
+    @staticmethod
+    def running_receipt(stem: str, text: str) -> InvocationResult | None:
+        """The receipt in `text` when it is still `status: running`, else `None` (CBN-475).
+
         A text prefilter skips terminal receipts before the YAML parse, since the
-        directory is global and only grows. Skip-not-fail like `list_runs`: an
-        unreadable receipt is not a reason to stop a run.
+        directory is global and only grows. A bad body is `None`, never an error.
+        """
+        if "\nstatus: running\n" not in text:
+            return None
+        try:
+            result = InvocationResult.model_validate(yaml.safe_load(text))
+        except (yaml.YAMLError, ValidationError):
+            return None
+        # A body naming another file would be rewritten there, leaving this one running.
+        if stem != result.receipt_id or result.status.value != "running":
+            return None
+        return result
+
+    def invocation_texts_newest_first(self) -> Iterator[tuple[str, str]]:
+        """`(file stem, raw text)` per receipt, newest first by its time-prefixed name.
+
+        Unparsed, so a caller can prefilter before the YAML cost (CBN-472): the
+        directory is global and only grows. An unreadable file is skipped. The one
+        walk every receipt read rides (CBN-475).
         """
         directory = self.home / "invocations"
         if not directory.is_dir():
-            return []
-        found: list[InvocationResult] = []
-        for path in sorted(directory.glob("*.yaml")):
+            return
+        for path in sorted(directory.glob("*.yaml"), reverse=True):
             text = read_text_or_none(path)
-            if text is None or "\nstatus: running\n" not in text:
-                continue
-            try:
-                result = InvocationResult.model_validate(yaml.safe_load(text))
-            except (yaml.YAMLError, ValidationError):
-                continue
-            # A body naming another file would be rewritten there, leaving this one running.
-            if path.stem != result.receipt_id:
-                continue
-            if project_id in (None, result.project) and result.status.value == "running":
-                found.append(result)
-        return found
+            if text is not None:
+                yield path.stem, text
 
     def rollups_dir(self, project_id: str) -> Path:
         return self.home / "rollups" / project_id
@@ -395,6 +417,12 @@ class Store:
         """
         loaded = (self._load_run(path) for path in self._run_files(project_id))
         return [record for record in loaded if record is not None]
+
+    def load_run(self, project_id: str, filename: str) -> RunRecord | None:
+        """One exact record in this project's store, never an external receipt path."""
+        if "\0" in filename or Path(filename).name != filename or not filename.endswith(".yaml"):
+            return None
+        return self._load_run(self.runs_dir(project_id) / filename)
 
     def runs_for_tasks(self, project_id: str, task_ids: frozenset[str]) -> list[RunRecord]:
         return [run for run in self.list_runs(project_id) if run.task_id in task_ids]

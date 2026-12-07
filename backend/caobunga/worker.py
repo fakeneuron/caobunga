@@ -18,6 +18,9 @@ from pydantic import BaseModel, ConfigDict
 from caobunga.errors import UserError
 
 ENV_WORKER = "CAOBUNGA_WORKER"
+# Set in every worker session's environment by the adapter that spawns it, so a
+# worker that shells out to `caobunga run` / `fleet` is refused (CBN-524).
+ENV_IN_WORKER = "CAOBUNGA_IN_WORKER"
 WORKER_LOCAL = "local"
 DEFAULT_WORKER = WORKER_LOCAL
 

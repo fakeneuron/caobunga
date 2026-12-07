@@ -23,6 +23,7 @@ from caobunga.close import (
     diff_new_rows,
     extract_follow_ups,
     extract_summary,
+    extract_unattended_candidates,
     inspect_close,
     is_descoped,
     read_parked_follow_ups,
@@ -1042,6 +1043,14 @@ def test_external_review_box_reads_the_v7_micro_label() -> None:
         assert external_review_box(_micro_note(unfilled)) == "missing", unfilled
 
 
+def test_external_review_box_reads_the_v8_3_micro_na_fold_as_na() -> None:
+    """CBN-473: a v8.3.0 micro note may fold the review into its `**N/A:**` line."""
+    folded = (
+        "**N/A:** Best Practices — docs only · External review — two-line diff · Docs — no change"
+    )
+    assert external_review_box(_micro_note(folded)) == "na"
+
+
 def test_external_review_box_micro_label_ignored_on_a_full_note() -> None:
     """On a full note the box decides; a label in Testing Notes is prose."""
     prose = "**External review:** /code-review medium clean"
@@ -1643,3 +1652,106 @@ def test_tree_after_does_not_strip_a_mid_token_globstar(tmp_path: Path) -> None:
     assert sha is not None
     (repo / "foobar.py").write_text("x\n", encoding="utf-8")
     assert "1 outside worker footprint: ?? foobar.py" in tree_after(repo, "CBN-011", since=sha)
+
+
+def _summary(body: str) -> str:
+    """A note whose Final Summary holds `body`, with a Testing Notes receipt above it."""
+    return (
+        "**Testing Notes:**\n\n"
+        "- `grep -q 'unattended-candidates:' SPEC.md` → 0\n"
+        "unattended-candidates: CBN-000\n\n"
+        f"**Final Summary:**\n\nClosed it.\n\n{body}\n\n**Archived:** 2026-11-29\n"
+    )
+
+
+def test_extract_unattended_candidates_reads_the_fleet_shapes() -> None:
+    """CBN-519: bare, bulleted and bolded labels all name the same value."""
+    for line in (
+        "unattended-candidates: FE-492, FE-493",
+        "- unattended-candidates: FE-492, FE-493",
+        "- **unattended-candidates:** FE-492, FE-493",
+        "**unattended-candidates:** FE-492, FE-493",
+        "**unattended-candidates**: FE-492, FE-493",
+    ):
+        assert extract_unattended_candidates(_summary(line)) == "FE-492, FE-493", line
+
+
+def test_extract_unattended_candidates_drops_a_wrapping_closer() -> None:
+    """A code-span or whole-line-bold wrapper's closer is markup, not the value."""
+    span = "`unattended-candidates: CBN-183` (predicate admitted the row)"
+    assert extract_unattended_candidates(_summary(span)) == "CBN-183 (predicate admitted the row)"
+    assert extract_unattended_candidates(_summary("**unattended-candidates: CBN-7**")) == "CBN-7"
+    assert extract_unattended_candidates(_summary("`unattended-candidates: none`")) == "none"
+
+
+def test_extract_unattended_candidates_keeps_the_value_verbatim() -> None:
+    """A `none (…)` reason is the filer's string; it is not parsed into ids."""
+    line = "- **unattended-candidates:** none (no `/ft-file-task --unattended` filing this run)."
+    assert extract_unattended_candidates(_summary(line)) == (
+        "none (no `/ft-file-task --unattended` filing this run)."
+    )
+
+
+def test_extract_unattended_candidates_reads_only_the_final_summary() -> None:
+    """A receipt or prose quoting the literal is not the line; absent is `None`."""
+    assert extract_unattended_candidates(_summary("No filing this run.")) is None
+    assert extract_unattended_candidates("unattended-candidates: CBN-1\n") is None
+    quoted = "The `unattended-candidates:` line is CBN-1."
+    assert extract_unattended_candidates(_summary(quoted)) is None
+    fenced = "```text\nunattended-candidates: CBN-1\n```"
+    assert extract_unattended_candidates(_summary(fenced)) is None
+    assert extract_unattended_candidates(_summary("unattended-candidates:   ")) is None
+
+
+def test_inspect_close_carries_unattended_candidates_off_the_archived_note(
+    tmp_path: Path,
+) -> None:
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    sha = git_head(repo)
+    assert sha is not None
+    (repo / ".flaitron" / "PLAN.md").write_text(CLOSED_PLAN, encoding="utf-8")
+    _archive_note(repo, "CBN-011")
+    archived = repo / ".flaitron" / "tasknote" / "archive" / "cbn" / "CBN-011.md"
+    archived.write_text(
+        archived.read_text(encoding="utf-8").replace(
+            "picks the next task.\n", "picks the next task.\n\nunattended-candidates: CBN-099\n"
+        ),
+        encoding="utf-8",
+    )
+    _commit(repo, "close CBN-011")
+    snap = inspect_close(repo, "CBN-011", sha)
+    assert snap is not None
+    assert snap.unattended_candidates == "CBN-099"
+
+
+def test_inspect_close_leaves_unattended_candidates_unset_without_the_line(
+    tmp_path: Path,
+) -> None:
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    sha = git_head(repo)
+    assert sha is not None
+    (repo / ".flaitron" / "PLAN.md").write_text(CLOSED_PLAN, encoding="utf-8")
+    _archive_note(repo, "CBN-011")
+    _commit(repo, "close CBN-011")
+    snap = inspect_close(repo, "CBN-011", sha)
+    assert snap is not None
+    assert snap.unattended_candidates is None
+
+
+def test_a_parked_note_carries_unattended_candidates_on_any_posture(tmp_path: Path) -> None:
+    """Unlike `follow_ups`, the park read is not drain-gated (CBN-519)."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    sha = git_head(repo)
+    assert sha is not None
+    note = repo / ".flaitron" / "tasknote" / "CBN-011.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(
+        "---\ntitle: t\nstatus: blocked\npark-reason: dependency — needs the pin\n---\n\n"
+        "**Final Summary:**\n\n- unattended-candidates: none\n",
+        encoding="utf-8",
+    )
+    _commit(repo, "park CBN-011")
+    snap = inspect_close(repo, "CBN-011", sha)
+    assert snap is not None
+    assert snap.outcome is Outcome.BLOCKED
+    assert snap.unattended_candidates == "none"

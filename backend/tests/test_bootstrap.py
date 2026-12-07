@@ -75,7 +75,7 @@ def test_runs_with_the_default_timeout_when_none_is_registered(tmp_path: Path) -
     repo, ctx = _worktree(tmp_path)
     seen: list[float] = []
 
-    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def run(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         seen.append(timeout)
         return 0, ""
 
@@ -129,6 +129,18 @@ def test_output_is_tailed_from_the_front(tmp_path: Path) -> None:
     assert result.output.endswith("END")
     assert len(result.output) == TAIL_CHARS
     assert "head dropped" in result.render()
+
+
+def test_failure_section_is_kept_and_labelled(tmp_path: Path) -> None:
+    """CBN-477: the shared clip keeps a failure banner the plain clip would drop."""
+    repo, ctx = _worktree(tmp_path)
+    body = "=" * 10 + " FAILURES " + "=" * 10 + "\nE   why\n" + "c" * (TAIL_CHARS * 2) + "END"
+    result = run_bootstrap(ctx, _record(repo, ["x"]), run=lambda *_: (1, body))
+    assert result is not None
+    assert result.section_kept
+    assert result.output.endswith("END")
+    assert "E   why" in result.output
+    assert "failure section + tail" in result.render()
 
 
 # --- absent configuration ---
@@ -275,7 +287,7 @@ def _just(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("caobunga.suite_verbs.shutil.which", lambda _: "/usr/bin/just")
 
 
-def _ok(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+def _ok(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
     return 0, f"ran in {cwd}\n"
 
 
@@ -368,7 +380,7 @@ def test_red_baseline_on_the_worktree_root_is_measured_not_refused(
     _just(monkeypatch)
     seen: list[Path] = []
 
-    def red(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:  # noqa: ARG001
+    def red(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
         seen.append(cwd)
         return (1, "1 failed\n") if argv[-1] == "test" else (0, "")
 

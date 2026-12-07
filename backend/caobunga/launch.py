@@ -60,6 +60,20 @@ def _is_usage_limit_refusal(client: Worker, session: Session | None) -> bool:
     return any(is_usage_limit_line(line) for line in lines)
 
 
+def _with_usage_limit_marker(
+    exc: WorkerError, client: Worker, session: Session | None
+) -> WorkerError:
+    """Keep a marker when the clipped summary quote dropped the tail's phrase (CBN-469).
+
+    The re-pick matches the tail. The receipt matches the summary, which quotes
+    one clipped line. A phrase past that cut would otherwise read as a generic
+    failure after partial work.
+    """
+    if _is_usage_limit_refusal(client, session) and not is_usage_limit_line(str(exc)):
+        return WorkerError(f"{exc} (usage-limit)", exc.escalation)
+    return exc
+
+
 def _tree_is_clean(root: Path) -> bool:
     """True only when porcelain is readable and empty. Unreadable is not clean."""
     lines = git_dirt(root)
@@ -245,6 +259,45 @@ def launch_posture(
     )
 
 
+def _pick(
+    record: RegistryRecord, candidate: NextTask, usage: Sequence[ProviderUsage] | None
+) -> Pick:
+    return pick(
+        candidate.plan_model,
+        provider=record.provider,
+        model=record.model,
+        providers=record.providers,
+        usage=usage,
+    )
+
+
+def _pick_refusal(exc: ValueError) -> UserError:
+    # No provider can run here is the machine's state, not this repo's:
+    # exit 5, so `fleet` does not skip it as a 2 (CBN-EPIC-313.5).
+    if isinstance(exc, ProviderUnavailable):
+        return Unlaunchable(str(exc))
+    return UserError(str(exc))
+
+
+def preflight_pick(
+    record: RegistryRecord, candidate: NextTask, deps: RunDeps, trace: InvocationTrace
+) -> list[ProviderUsage]:
+    """Refuse at `provider` before readiness builds a worktree or runs a suite (CBN-513).
+
+    Returns the usage rows it picked from, probed once here when `deps.usage`
+    is unset. `launch_until_close` picks from the same rows with an empty
+    exhausted overlay, so its first pick is this one; a fresh probe after the
+    worktree's minutes could refuse and retain `wt-<ID>` after all.
+    """
+    trace.result.stop_reason = StopReason.PROVIDER
+    rows = list(deps.usage) if deps.usage is not None else usage_mod.probe_all()
+    try:
+        _pick(record, candidate, rows)
+    except ValueError as exc:
+        raise _pick_refusal(exc) from exc
+    return rows
+
+
 def launch_until_close(
     client: Worker,
     attempt: Attempt,
@@ -256,13 +309,15 @@ def launch_until_close(
     start_sha: str,
     log_path: Path,
     baseline: list[str],
+    usage: Sequence[ProviderUsage],
     deps: RunDeps,
     trace: InvocationTrace,
 ) -> CloseSnapshot:
     """Pick → launch → wait, re-picking past a usage-limit refusal (CBN-213).
 
-    Session shutdown on exit is the caller's; this only retires a session it
-    is about to replace.
+    `usage` is the rows `preflight_pick` picked from (CBN-513). Session
+    shutdown on exit is the caller's; this only retires a session it is about
+    to replace.
     """
     timeout = deps.timeout
     assert timeout is not None  # noqa: S101 — `_execute_run` resolved it; fail before any launch
@@ -270,21 +325,11 @@ def launch_until_close(
     while True:
         trace.result.stop_reason = StopReason.PROVIDER
         try:
-            chosen = pick(
-                candidate.plan_model,
-                provider=record.provider,
-                model=record.model,
-                providers=record.providers,
-                usage=_usage_with_exhausted(deps.usage, attempt.exhausted),
-            )
+            chosen = _pick(record, candidate, _usage_with_exhausted(usage, attempt.exhausted))
         except ValueError as exc:
             if last_fail is not None:
                 return _failed_from_worker(last_fail, root, candidate.task_id, baseline)
-            # No provider can run here is the machine's state, not this repo's:
-            # exit 5, so `fleet` does not skip it as a 2 (CBN-EPIC-313.5).
-            if isinstance(exc, ProviderUnavailable):
-                raise Unlaunchable(str(exc)) from exc
-            raise UserError(str(exc)) from exc
+            raise _pick_refusal(exc) from exc
         ran = (attempt.provider, attempt.model)
         attempt.provider = chosen.provider
         attempt.model = chosen.model
@@ -351,7 +396,8 @@ def launch_until_close(
             # it just falls back to the generic reason rather than inventing one.
             reason = exc.escalation or Escalation.WORKER_ERROR
             if not _should_repick(record, reason, client, attempt.session, root, start_sha):
-                return _failed_from_worker(exc, root, candidate.task_id, baseline)
+                kept = _with_usage_limit_marker(exc, client, attempt.session)
+                return _failed_from_worker(kept, root, candidate.task_id, baseline)
             attempt.exhausted.add(chosen.provider)
             last_fail = exc
             if deps.echo is not None:

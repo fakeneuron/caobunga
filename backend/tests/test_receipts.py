@@ -6,7 +6,7 @@ import errno
 import os
 import signal
 import subprocess
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,13 +34,17 @@ from conftest import (
     _usage,
     _UsageLimitThenCloseWorker,
 )
+from test_cli import _count_receipt_reads, _finished_receipt, _receipt_names, _running_receipt
 
 from caobunga import loop
 from caobunga.errors import ReceiptUnwritten, UserError, WorkerError
 from caobunga.flaitron import ProjectRead, read_project
 from caobunga.git import git_dirt, git_head
 from caobunga.invocation import (
+    BaselineStreak,
     InvocationTrace,
+    baseline_streaks,
+    fleet_receipt_read,
     reconcile_stale,
     running_verdicts,
     stale_receipts,
@@ -58,7 +62,15 @@ from caobunga.models import (
     compact_utc,
     utc_now,
 )
-from caobunga.recovery import _NO_RECOVERY_STOPS, _RECOVERY, _parked_descoped
+from caobunga.recovery import (
+    _NO_RECOVERY_STOPS,
+    _RECOVERY,
+    _parked_descoped,
+    _usage_limit_partial,
+    baseline_unsettled,
+    recovery_steps,
+)
+from caobunga.run_echo import baseline_unsettled_message
 from caobunga.store import Store
 from caobunga.suite import SuiteRun
 from caobunga.worker import STATUS_ERROR, STATUS_EXITED, Session
@@ -207,6 +219,130 @@ def test_invocation_refusals_are_durable_without_run_records(
         assert result.stop_reason == "disabled"
 
 
+@pytest.mark.parametrize(("verdict", "ceiling"), [("red", False), ("timeout", True)])
+def test_mid_drain_red_baseline_receipt_names_the_previous_record(
+    tmp_path: Path, caobunga_home: Path, verdict: str, *, ceiling: bool
+) -> None:
+    """CBN-510: a red re-baseline after a recorded run keeps that record on the receipt,
+    and its recovery says no *further* worker ran, naming the record's commit."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, tier=ExecutionTier.PROCEED_ON_GREEN)
+    fake = FakeWorker()
+    not_green = _not_green_suite(verdict, baseline_green=False)
+    calls = 0
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # a commit stacked during CBN-011's post-close suite (CBN-356)
+            (repo / ".flaitron" / "PLAN-ARCHIVE.md").write_text("rotated\n", encoding="utf-8")
+            _commit(repo, "chore: rotate Completed")
+        return not_green(root, st) if calls == 3 else _green_suite(root, st)
+
+    with _closing_client(fake, lambda _msg: _close_worker(repo, "CBN-011", CLOSED_PLAN)) as worker:
+        result = _invoke("app", store, worker=worker, run_suite=runner)
+    assert result.stop_reason == "baseline"
+    assert result.legacy_exit_code == 2
+    (first,) = store.list_runs("app")
+    assert first.commit_sha is not None
+    assert len(result.run_records) == 1
+    assert result.suite_log is not None
+    assert result.suite_log.endswith("-CBN-012-baseline.log")
+    named = f"no further worker ran after CBN-011 (commit {first.commit_sha[:12]})"
+    assert result.detail is not None
+    assert named in result.detail
+    (step,) = [step for step in result.recovery if "baseline" in step]
+    assert step.startswith(f"The invocation finished; {named}. Keep that record and its commit.")
+    assert "HEAD moved off the last green suite" in step
+    assert ("ceiling" in step) is ceiling
+    assert step.endswith("just test, just lint and just typecheck to green.")
+    assert not any("no worker ran" in line for line in result.recovery)
+    # A missing `just` (exit 5) is not a moved HEAD: it keeps the first-dispatch step.
+    machine = recovery_steps(result.model_copy(update={"legacy_exit_code": 5}), first)
+    assert not any("HEAD moved off" in line for line in machine)
+
+
+def test_unsettled_baseline_receipt_points_at_the_committer(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-512: the re-measure cap's refusal is a `baseline` stop whose recovery
+    says to stop what commits during the suite, not to fix a red verb."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+    worker = FakeWorker()
+    calls = 0
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        nonlocal calls
+        calls += 1
+        (repo / ".flaitron" / "PLAN-ARCHIVE.md").write_text(f"{calls}\n", encoding="utf-8")
+        _commit(repo, f"chore: suite commit {calls}")
+        return _green_suite(root, st)
+
+    result = _invoke("app", store, worker=worker, run_suite=runner)
+    assert result.status is InvocationStatus.REFUSED
+    assert result.stop_reason == "baseline"
+    assert result.legacy_exit_code == 2
+    assert not worker.launches
+    assert result.suite_log is None
+    assert "HEAD moved during 4 baselines in a row" in result.detail
+    (step,) = [step for step in result.recovery if "baseline" in step]
+    assert step.startswith("The invocation finished and no worker ran. HEAD moved during every")
+    assert "stop it, then rerun." in step
+    assert "fix" not in step
+    # Mid-drain the same step keeps the previous record.
+    last = RunRecord(
+        project="app",
+        task_id="CBN-011",
+        outcome=Outcome.BLOCKED,  # a committed park; a close needs a suite
+        closed_at=utc_now(),
+        commit_sha="a" * 40,
+        summary="parked",
+    )
+    (mid,) = [s for s in recovery_steps(result, last) if "baseline" in s]
+    assert mid.startswith(
+        f"The invocation finished; no further worker ran after CBN-011 (commit {'a' * 12}). "
+        "Keep that record and its commit. HEAD moved during every"
+    )
+
+
+def test_unsettled_message_is_what_the_recovery_reads_back() -> None:
+    """CBN-512: the cap refusal is told apart by its `detail`; tie the two strings."""
+    assert baseline_unsettled(baseline_unsettled_message("app", "CBN-011", 4, "a" * 40))
+    assert not baseline_unsettled("app: invocation finished — no worker ran. The suite baseline")
+
+
+def test_re_pick_that_finds_nothing_keeps_the_previous_records_receipt_fields(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-512: a re-pick that ends the drain does not leave the aborted pick on
+    the receipt as if it had been dispatched."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, tier=ExecutionTier.PROCEED_ON_GREEN)
+    fake = FakeWorker()
+    calls = 0
+
+    def runner(root: Path, st: Store) -> SuiteRun:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # stacked during CBN-011's post-close suite: forces a re-baseline
+            (repo / ".flaitron" / "PLAN-ARCHIVE.md").write_text("rotated\n", encoding="utf-8")
+            _commit(repo, "chore: rotate Completed")
+        if calls == 3:  # the operator closes CBN-012 by hand during that re-baseline
+            _close_worker(repo, "CBN-012", TWO_CLOSED)
+        return _green_suite(root, st)
+
+    with _closing_client(fake, lambda _msg: _close_worker(repo, "CBN-011", CLOSED_PLAN)) as worker:
+        result = _invoke("app", store, worker=worker, run_suite=runner)
+    assert len(fake.launches) == 1
+    assert [run.task_id for run in store.list_runs("app")] == ["CBN-011"]
+    assert result.task_id == "CBN-011"
+    assert calls == 3
+
+
 def test_red_baseline_receipt_is_a_refusal_pointing_at_its_log(
     tmp_path: Path, caobunga_home: Path
 ) -> None:
@@ -227,7 +363,29 @@ def test_red_baseline_receipt_is_a_refusal_pointing_at_its_log(
     assert result.suite_log is not None
     assert result.suite_log.endswith("-CBN-011-baseline.log")
     assert Path(result.suite_log).is_file()
-    assert any("already failing on the clean tree" in step for step in result.recovery)
+    assert any("invocation finished and no worker ran" in step for step in result.recovery)
+    assert result.detail is not None
+    assert "invocation finished — no worker ran" in result.detail
+    assert "onto a failure it did not cause" in result.detail
+    assert not any("already failing" in step for step in result.recovery)
+    assert not any("ceiling" in step for step in result.recovery)
+
+
+def test_timed_out_baseline_receipt_recovery_names_the_ceiling(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-471: the ceiling clause rides the recovery only when a baseline verb timed out."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo)
+    result = _invoke(
+        "app",
+        store,
+        worker=FakeWorker(),
+        run_suite=_not_green_suite("timeout", baseline_green=False),
+    )
+    assert result.stop_reason == "baseline"
+    assert any("the ceiling killed" in step for step in result.recovery)
 
 
 def test_invocation_invalid_timeout_env_stops_at_timeout_config(
@@ -334,7 +492,7 @@ def test_invocation_echo_names_the_outcome_cause(tmp_path: Path, caobunga_home: 
         "app", store, worker=_ExitedWorker(1, "", "Stopped before closure"), echo=lines.append
     )
     assert result.stop_reason == "outcome"
-    assert f"invocation: incomplete — outcome: {result.detail}; successful=false" in lines
+    assert f"invocation: incomplete — stop=outcome: {result.detail}; successful=false" in lines
 
 
 def test_invocation_gated_stop_keeps_the_summary_without_a_commit(
@@ -375,7 +533,7 @@ def test_invocation_outcome_stop_omits_the_summary_when_a_commit_closed_it(
     assert run.summary
     assert result.stop_reason == "outcome"
     assert run.summary not in result.detail
-    assert f"invocation: incomplete — outcome: {result.detail}; successful=false" in lines
+    assert f"invocation: incomplete — stop=outcome: {result.detail}; successful=false" in lines
     # The committed close is task evidence even though the drain stopped on it (CBN-301).
     assert "CBN-011" not in result.remaining_tasks
 
@@ -620,7 +778,7 @@ def test_invocation_failure_recovery_and_evidence(
     assert not result.successful
     assert result.task_id == "CBN-011"
     assert result.recovery
-    assert result.provider == "codex" and result.model
+    assert result.provider == "claude_code" and result.model
     if failure == "launch":
         assert "model access denied" in result.detail
         assert any("model access" in step for step in result.recovery)
@@ -1359,6 +1517,171 @@ def test_parked_descoped_is_false_without_a_readable_note(tmp_path: Path, unread
     assert _parked_descoped(run, path) is False
 
 
+def _partial_recovery(provider: str) -> str:
+    return (
+        f"{provider} is exhausted for CBN-011: a usage-limit refusal after "
+        "partial work (tree or HEAD moved), so the re-pick did not run. The partial "
+        f"work waits until {provider} has usage again; resume it attended and do not "
+        "relaunch it on another provider."
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr", "stdout"),
+    [
+        (1, "Error: usage limit reached", ""),
+        (0, "", "Error: session limit reached"),
+    ],
+)
+def test_usage_limit_after_partial_work_names_the_exhausted_provider(
+    tmp_path: Path,
+    caobunga_home: Path,
+    code: int,
+    stderr: str,
+    stdout: str,
+) -> None:
+    """CBN-469: a refusal after the tree moved stays a failure and names the provider."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, providers=["claude_code", "codex"])
+    lines: list[str] = []
+    worker = _UsageLimitThenCloseWorker(
+        lambda: None,
+        stderr=stderr,
+        stdout=stdout,
+        code=code,
+        dirty=lambda: (repo / "stray.txt").write_text("left behind\n", encoding="utf-8"),
+        always=True,
+    )
+    result = _invoke("app", store, worker=worker, echo=lines.append)
+    assert worker.launch_count == 1
+    assert result.provider == "claude_code"
+    assert not any(line.startswith("usage-limit:") for line in lines)
+    assert _partial_recovery("claude_code") in result.recovery
+    assert not any("Committed closure evidence is missing" in step for step in result.recovery)
+    assert not any("Nothing ran" in step for step in result.recovery)
+
+
+def test_usage_limit_after_partial_work_names_the_provider_when_the_quote_clips_the_marker(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-469: a marker past the summary clip still names the provider."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, providers=["claude_code", "codex"])
+    stderr = f"{'word ' * 200}usage limit reached"
+    assert len(stderr) > 500
+    worker = _UsageLimitThenCloseWorker(
+        lambda: None,
+        stderr=stderr,
+        dirty=lambda: (repo / "stray.txt").write_text("left behind\n", encoding="utf-8"),
+        always=True,
+    )
+    result = _invoke("app", store, worker=worker)
+    run = store.last_run("app")
+    assert run is not None and run.summary is not None
+    assert "usage-limit" in run.summary
+    assert "usage limit reached" not in run.summary
+    assert worker.launch_count == 1
+    assert _partial_recovery("claude_code") in result.recovery
+
+
+def test_usage_limit_after_partial_moved_head_names_the_exhausted_provider(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-469: a commit then a refusal is partial work, even when porcelain is empty."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, providers=["claude_code", "codex"])
+    start = git_head(repo)
+
+    def commit_then_refuse() -> None:
+        (repo / "work.txt").write_text("half done\n", encoding="utf-8")
+        _commit(repo, "wip: CBN-011")
+
+    worker = _UsageLimitThenCloseWorker(lambda: None, dirty=commit_then_refuse, always=True)
+    result = _invoke("app", store, worker=worker)
+    assert git_dirt(repo) == []
+    assert result.head_sha != start
+    assert worker.launch_count == 1
+    assert _partial_recovery("claude_code") in result.recovery
+    assert not any("Nothing ran" in step for step in result.recovery)
+
+
+def test_pinned_usage_limit_after_partial_work_names_the_provider(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """A hard pin still does not pivot, and the partial work still names that pin."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, provider="codex")
+    worker = _UsageLimitThenCloseWorker(
+        lambda: None,
+        dirty=lambda: (repo / "stray.txt").write_text("left behind\n", encoding="utf-8"),
+        always=True,
+    )
+    result = _invoke("app", store, worker=worker)
+    assert worker.launch_count == 1
+    assert result.provider == "codex"
+    assert _partial_recovery("codex") in result.recovery
+
+
+def test_usage_limit_before_any_work_stays_nothing_ran(tmp_path: Path, caobunga_home: Path) -> None:
+    """CBN-284 holds: a clean unmoved refusal is not partial work, pin or not."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, provider="claude_code")
+    worker = _UsageLimitThenCloseWorker(lambda: None, always=True)
+    result = _invoke("app", store, worker=worker)
+    assert worker.launch_count == 1
+    assert result.tree == []
+    text = " ".join(result.recovery)
+    assert "Nothing ran for CBN-011" in text
+    assert "once the provider has usage" in text
+    assert "partial work waits" not in text
+
+
+def test_rate_limit_after_partial_work_stays_closure_missing(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """A generic 429 is not leftover-exhausted, so the old recovery stays."""
+    repo = _git_repo(tmp_path, OPEN_PLAN)
+    store = Store(caobunga_home)
+    _register(store, repo, providers=["claude_code", "codex"])
+    worker = _UsageLimitThenCloseWorker(
+        lambda: None,
+        stderr="waiting on a rate limit",
+        dirty=lambda: (repo / "stray.txt").write_text("left behind\n", encoding="utf-8"),
+        always=True,
+    )
+    result = _invoke("app", store, worker=worker)
+    assert any("Committed closure evidence is missing" in step for step in result.recovery)
+    assert not any("partial work waits" in step for step in result.recovery)
+
+
+def test_usage_limit_partial_ignores_an_unreadable_or_unmoved_head() -> None:
+    """An unreadable HEAD is not 'moved', and a summary with no provider cannot name one."""
+    run = RunRecord(
+        project="app",
+        task_id="CBN-011",
+        outcome=Outcome.FAILED,
+        closed_at=utc_now(),
+        escalation_reason=Escalation.WORKER_ERROR,
+        provider="codex",
+        summary="worker reached ERROR (stderr: Error: usage limit reached)",
+    )
+    assert _usage_limit_partial(run, tree=[], head_sha=None, start_sha="abc") is None
+    assert _usage_limit_partial(run, tree=[], head_sha="abc", start_sha="abc") is None
+    assert _usage_limit_partial(
+        run, tree=None, head_sha="def", start_sha="abc"
+    ) == _partial_recovery("codex")
+    unnamed = run.model_copy(update={"provider": None})
+    assert (
+        _usage_limit_partial(unnamed, tree=["?? stray.txt"], head_sha="abc", start_sha="abc")
+        is None
+    )
+
+
 def test_invocation_worker_exited_with_moved_head_keeps_closure_missing_text(
     tmp_path: Path, caobunga_home: Path
 ) -> None:
@@ -1575,3 +1898,213 @@ def test_receipt_without_worktrees_loads_from_a_legacy_file(
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     assert "worktrees" not in yaml.safe_load(path.read_text(encoding="utf-8"))
     assert store.load_invocation(stale.receipt_id).worktrees == []
+
+
+_T0 = datetime(2026, 11, 5, 2, 14, tzinfo=UTC)
+
+
+def test_baseline_streak_counts_refusals_back_to_the_last_dispatch(tmp_path: Path) -> None:
+    """CBN-472: only a dispatch clears; stops before the gate and live receipts are skipped."""
+    store = Store(tmp_path / "home")
+    _finished_receipt(store, "app", _T0, StopReason.BASELINE)  # before the dispatch: not counted
+    _finished_receipt(
+        store,
+        "app",
+        _T0 + timedelta(hours=1),
+        StopReason.COMPLETE,
+        status=InvocationStatus.COMPLETE,
+        run_records=["runs/app/x.yaml"],
+    )
+    _finished_receipt(store, "app", _T0 + timedelta(hours=2), StopReason.BASELINE)
+    _finished_receipt(
+        store, "app", _T0 + timedelta(hours=3), StopReason.EMPTY, status=InvocationStatus.EMPTY
+    )
+    _finished_receipt(store, "app", _T0 + timedelta(hours=4), StopReason.DIRTY_TREE)
+    _finished_receipt(store, "app", _T0 + timedelta(hours=5), StopReason.BASELINE)
+    _running_receipt(store, "app", os.getpid())
+    _finished_receipt(store, "other", _T0, StopReason.BASELINE)
+
+    assert baseline_streaks(store, ["app"]) == {
+        "app": BaselineStreak(since=_T0 + timedelta(hours=2), refusals=2)
+    }
+
+
+def test_baseline_streak_absent_once_a_later_run_dispatches(tmp_path: Path) -> None:
+    store = Store(tmp_path / "home")
+    _finished_receipt(store, "app", _T0, StopReason.BASELINE)
+    _finished_receipt(
+        store,
+        "app",
+        _T0 + timedelta(hours=1),
+        StopReason.INCOMPLETE,
+        status=InvocationStatus.INCOMPLETE,
+        run_records=["runs/app/x.yaml"],
+    )
+    _finished_receipt(store, "quiet", _T0, StopReason.EMPTY, status=InvocationStatus.EMPTY)
+
+    assert baseline_streaks(store, ["app", "quiet", "unknown"]) == {}
+
+
+def test_baseline_streak_skips_an_unreadable_receipt(tmp_path: Path) -> None:
+    store = Store(tmp_path / "home")
+    receipt = _finished_receipt(store, "app", _T0, StopReason.BASELINE)
+    bad = store.invocation_file(f"{compact_utc(_T0 + timedelta(hours=1))}-{'0' * 32}")
+    bad.write_text("project: app\nstop_reason: baseline\n: [", encoding="utf-8")
+
+    assert baseline_streaks(store, ["app"]) == {
+        "app": BaselineStreak(since=receipt.started_at, refusals=1)
+    }
+
+
+def test_baseline_streak_ignores_a_missing_just(tmp_path: Path) -> None:
+    """Exit 5 at the baseline stage is the machine's state, not a red suite (review F1)."""
+    store = Store(tmp_path / "home")
+    _finished_receipt(store, "app", _T0, StopReason.BASELINE, exit_code=5)
+
+    assert baseline_streaks(store, ["app"]) == {}
+
+
+def test_baseline_streak_starts_at_a_mid_drain_red_baseline(tmp_path: Path) -> None:
+    """A drain that dispatched, then re-measured red, counts once and ends the walk."""
+    store = Store(tmp_path / "home")
+    _finished_receipt(store, "app", _T0, StopReason.BASELINE)  # behind the dispatch
+    _finished_receipt(
+        store,
+        "app",
+        _T0 + timedelta(hours=1),
+        StopReason.BASELINE,
+        status=InvocationStatus.INCOMPLETE,
+        run_records=["runs/app/x.yaml"],
+    )
+
+    assert baseline_streaks(store, ["app"]) == {
+        "app": BaselineStreak(since=_T0 + timedelta(hours=1), refusals=1)
+    }
+
+
+def _unsettled_receipt(store: Store, at: datetime, **kwargs: Any) -> None:
+    """A baseline stop whose `detail` is the CBN-512 re-measure cap, not a red suite."""
+    receipt = _finished_receipt(store, "app", at, StopReason.BASELINE, **kwargs)
+    store.write_invocation(
+        receipt.model_copy(
+            update={"detail": baseline_unsettled_message("app", "CBN-011", 4, "a" * 40)}
+        )
+    )
+
+
+def test_baseline_streak_skips_the_remeasure_cap(tmp_path: Path) -> None:
+    """CBN-514: a moving-but-green baseline neither starts nor extends a red streak."""
+    store = Store(tmp_path / "home")
+    red = _finished_receipt(store, "app", _T0, StopReason.BASELINE)
+    _unsettled_receipt(store, _T0 + timedelta(hours=1))
+
+    assert baseline_streaks(store, ["app"]) == {
+        "app": BaselineStreak(since=red.started_at, refusals=1)
+    }
+
+
+def test_baseline_streak_absent_when_only_the_remeasure_cap_stopped(tmp_path: Path) -> None:
+    store = Store(tmp_path / "home")
+    _unsettled_receipt(store, _T0)
+
+    assert baseline_streaks(store, ["app"]) == {}
+
+
+def test_baseline_streak_clears_on_a_remeasure_cap_that_dispatched(tmp_path: Path) -> None:
+    """A mid-drain cap after a worker ran: that dispatch passed the gate, so it ends the walk."""
+    store = Store(tmp_path / "home")
+    _finished_receipt(store, "app", _T0, StopReason.BASELINE)
+    _unsettled_receipt(
+        store,
+        _T0 + timedelta(hours=1),
+        status=InvocationStatus.INCOMPLETE,
+        run_records=["runs/app/x.yaml"],
+    )
+
+    assert baseline_streaks(store, ["app"]) == {}
+
+
+def test_baseline_streak_clears_on_an_abandoned_run_that_dispatched(tmp_path: Path) -> None:
+    """A dispatch passed the gate whatever became of the run after it."""
+    store = Store(tmp_path / "home")
+    _finished_receipt(store, "app", _T0, StopReason.BASELINE)
+    abandoned = InvocationResult(
+        invocation_id=compact_utc(_T0 + timedelta(hours=1)),
+        receipt_id=f"{compact_utc(_T0 + timedelta(hours=1))}-{'a' * 32}",
+        project="app",
+        started_at=_T0 + timedelta(hours=1),
+        finished_at=_T0 + timedelta(hours=2),
+        status=InvocationStatus.ABANDONED,
+        stop_reason=StopReason.PROCESS_GONE,
+        run_records=["runs/app/x.yaml"],
+    )
+    store.write_invocation(abandoned)
+
+    assert baseline_streaks(store, ["app"]) == {}
+
+
+def _running_at(store: Store, project: str, at: datetime, pid: int | None) -> InvocationResult:
+    """A `running` receipt started at `at`, so a test can place it among finished ones."""
+    receipt = InvocationResult(
+        invocation_id=compact_utc(at),
+        receipt_id=f"{compact_utc(at)}-{'b' * 32}",
+        project=project,
+        started_at=at,
+        pid=pid,
+    )
+    store.write_invocation(receipt)
+    return receipt
+
+
+def test_fleet_receipt_read_matches_the_two_separate_reads(tmp_path: Path) -> None:
+    """CBN-475: one walk returns what `running_verdicts` and `baseline_streaks` did apart."""
+    store = Store(tmp_path / "home")
+    _finished_receipt(store, "app", _T0, StopReason.BASELINE)
+    newer = _running_at(store, "other", _T0 + timedelta(hours=3), os.getpid())
+    older = _running_at(store, "app", _T0 + timedelta(hours=1), os.getpid())
+    _finished_receipt(store, "app", _T0 + timedelta(hours=2), StopReason.BASELINE)
+    bad = store.invocation_file(f"{compact_utc(_T0 + timedelta(hours=4))}-{'0' * 32}")
+    bad.write_text("project: app\nstatus: running\n: [", encoding="utf-8")
+
+    read = fleet_receipt_read(store, ["app"])
+
+    assert read.verdicts == running_verdicts(store, None)
+    # Oldest first, as `running_invocations` has always returned them.
+    assert [receipt.receipt_id for receipt, _ in read.verdicts] == [
+        older.receipt_id,
+        newer.receipt_id,
+    ]
+    assert read.streaks == baseline_streaks(store, ["app"])
+    assert read.streaks == {"app": BaselineStreak(since=_T0, refusals=2)}
+
+
+def test_fleet_receipt_read_keeps_walking_once_every_streak_is_settled(tmp_path: Path) -> None:
+    """The streak walk's early break must not hide a running receipt behind it."""
+    store = Store(tmp_path / "home")
+    old = _running_at(store, "app", _T0, os.getpid())
+    _finished_receipt(
+        store,
+        "app",
+        _T0 + timedelta(hours=1),
+        StopReason.COMPLETE,
+        status=InvocationStatus.COMPLETE,
+        run_records=["runs/app/x.yaml"],
+    )
+
+    read = fleet_receipt_read(store, ["app"])
+
+    assert read.streaks == {}
+    assert [receipt.receipt_id for receipt, _ in read.verdicts] == [old.receipt_id]
+
+
+def test_fleet_receipt_read_reads_each_receipt_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Store(tmp_path / "home")
+    _finished_receipt(store, "app", _T0, StopReason.BASELINE)
+    _running_at(store, "app", _T0 + timedelta(hours=1), os.getpid())
+    reads = _count_receipt_reads(monkeypatch)
+
+    fleet_receipt_read(store, ["app"])
+
+    assert sorted(reads) == _receipt_names(store)

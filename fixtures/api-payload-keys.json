@@ -78,6 +78,7 @@
     "follow_ups",
     "marked_tasks",
     "new_rows",
+    "unattended_candidates",
     "log_path",
     "foreign_commits",
     "suite",

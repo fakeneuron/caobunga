@@ -54,7 +54,20 @@ On 2026-10-17 two `fleet` legs drained, closed tasks, and then parked one for a 
 - **A new `run` exit for a parked drain.** Rejected: it breaks the direct-run exit promise a second time, after CBN-EPIC-313.5, and it leaves a closed-but-red suite exiting `0` and reading `ok`.
 - **A new `run` exit for any unsuccessful invocation.** Rejected: it reverses CBN-EPIC-202.4's deliberate "the exit code does not change" for a red suite and breaks the same promise.
 
-This reverses CBN-EPIC-313.5's second rejected alternative, but only for exit `0`. Its objection, that `fleet` "reads nothing but exit codes" and would couple to a line format, still holds for every other code, where the code is enough. At `0` the exit code cannot separate a finished scope from a park, while CONTRACT §"Invocation results" already tells aggregators to read `successful`. The coupling is kept small. Only the `invocation-record:` prefix is matched, and the file is loaded by its id through `Store.load_invocation`, so a line can name only a receipt under this home. A receipt that will not load fails the leg, since an unreadable receipt is not evidence of success. A child that names no receipt keeps its exit-code meaning, because `observe` legitimately names none and `fleet` never learns a child's tier. `test_fleet.py` drives a real child, so a reworded `invocation-record:` echo fails there and cannot quietly turn every leg back to `ok`. A park is the operator's to resolve, the same as `failed`, so it takes the escalation exit and not a skip.
+This reverses CBN-EPIC-313.5's second rejected alternative, but only for exit `0`. ⚠️ Extended to an unsuccessful exit `3` by CBN-468 — §"Entry points — an exit-3 leg answers to its receipt (CBN-468)". Its objection, that `fleet` "reads nothing but exit codes" and would couple to a line format, still holds for every other code, where the code is enough. At `0` the exit code cannot separate a finished scope from a park, while CONTRACT §"Invocation results" already tells aggregators to read `successful`. The coupling is kept small. Only the `invocation-record:` prefix is matched, and the file is loaded by its id through `Store.load_invocation`, so a line can name only a receipt under this home. A receipt that will not load fails the leg, since an unreadable receipt is not evidence of success. A child that names no receipt keeps its exit-code meaning, because `observe` legitimately names none and `fleet` never learns a child's tier. `test_fleet.py` drives a real child, so a reworded `invocation-record:` echo fails there and cannot quietly turn every leg back to `ok`. A park is the operator's to resolve, the same as `failed`, so it takes the escalation exit and not a skip. A successful exit `3` stays the skip this section describes.
+
+## Entry points — an exit-3 leg answers to its receipt (CBN-468)
+
+On 2026-11-05 a `fleet` leg for a registered repo exited `3`. Its invocation receipt was unsuccessful: an incomplete denied scope (`successful: false`), the shape `NoTaskError` records when the first read authorizes denied or unparsed rows and then has nothing to launch. CBN-372 consults the receipt only on exit `0`, so the row read `nothing eligible` and the fleet folded the leg as a skip. The denied scope was on the receipt the whole time.
+
+`fleet` now runs the same receipt read on exit `3`. An unsuccessful receipt supplies the row's meaning (`<status> (<stop_reason>)`, plus any park handoff the exit-0 path already appends) and the leg folds as stopped-short (`4`). A successful exit `3` — an empty queue, status `empty` — and a child that names no receipt stay `nothing eligible` and stay skips. Exit `2` stays a skip: its code already says `refused`. Direct-run exits are unchanged.
+
+Recorded with the filing, over two alternatives:
+
+- **A new `run` exit for an incomplete first read.** Rejected: it breaks the direct-run exit promise again, after CBN-EPIC-313.5 and the alternatives CBN-372 declined. Exit `3` still means "no next task" for a direct `run`. The fleet is the aggregator CONTRACT already tells to read `successful`.
+- **Failing every exit `3`.** Rejected: a genuinely empty queue is the repo's state, the skip CBN-312 defined. Only an unsuccessful receipt is evidence the scope stopped short.
+
+An unreadable receipt on exit `3` fails the leg, the same bias CBN-372 took at exit `0`: a receipt that will not load is not evidence of an empty queue. The last `invocation-record:` line wins, as it does at exit `0`.
 
 ## Entry points — `fleet --jobs` default 3 → 4 (2026-10-20)
 
@@ -112,6 +125,7 @@ The window was UTC through CBN-032 and was changed deliberately by CBN-EPIC-95.4
 
 - **Follow-up block (CBN-121).** Rendered in the digest because a drain closes tasks with nobody reading the transcript, so the digest is the first place an operator meets what those runs discovered.
 - **`new_rows` after follow-ups (CBN-138.3).** The same argument one step later: a proposal is what the worker said, a new row is what it wrote into the target PLAN — so proposals print first and their result second. Each row states its marker state because a bare id would leave the reader inferring it from the heading count, which fails the moment a run files a mix.
+- **`unattended candidates:` after the rows, before `hermes:` (CBN-520).** What the worker filed comes first, then which of those rows its predicate admitted for `[unattended]`, then the reviewer's judgment. Shown verbatim even when it is `none (…)`, as `status` does (CBN-519), and omitted when the record carries none.
 - **`hermes:` line last (CBN-148).** What the worker said and wrote come first, the reviewer's judgment of it last.
 - **`[code]` tag on the task-id line (CBN-160).** It is the fleet-scannable count/sort key, so it belongs where a reader scans task-by-task rather than after the prose the `hermes:` line already carries.
 - **`[suite: …]` green-silent (CBN-EPIC-202.5).** `suite` is a required field on every closure outcome (`CONTRACT.md` §Compatibility), so an unconditional tag would fire on nearly every bullet. A red/timeout/refused suite is the anomaly worth a scan; a green one needs no comment.
@@ -263,3 +277,52 @@ keep running modules a worker has since edited. Mechanism: [decisions/cli-fleet-
 **Recorded, not enforced.** `register` does not special-case this path, and v1
 adds no check. Why no guard: [decisions/cli-fleet-surface.md](cli-fleet-surface.md)
 §"Self-drive — why `gated`, and why no guard".
+
+## Entry points — fleet parent presentation (CBN-480)
+
+The 2026-11-09 survey covered 26 projects: 14 had nothing eligible, nine closed
+twelve tasks, and three refused (two existing individual runs, one red baseline).
+Repeated denial lists and generic recovery dominated the stream. Exit/meaning/time
+alone could not show what actually ran, or distinguish an active-run refusal from
+a baseline repair. The parent now renders tasks, landed-commit counts, tier and next
+action from each child's invocation receipt and this store's run records. A selected
+`task_id` is not proof of dispatch; only referenced run records populate tasks run.
+Missing records render unknown, never zero commits or invented success.
+
+The receipt is attention-first, while dispatch remains registry order and the exit
+fold remains unchanged. Default output hides only known denial chatter; `--verbose`
+restores the original complete prefixed child stream. Failures, park questions,
+withdrawn allows, recovery for refusals and receipt pointers stay visible. Children
+still emit plain output through pipes; only the parent applies the existing TTY /
+NO_COLOR / TERM policy after the slug prefix. No transcript files, report schemas,
+retries, registrations or marker writes are added. Suite wait/execution telemetry
+is a separate run-progress concern, outside this presentation change.
+
+## Entry points — fleet receipt examples (CBN-498)
+
+Context relocated from CONTRACT; current rules remain there. Unlinked section references and positional wording refer to the original CONTRACT context.
+
+When a child's receipt reads `successful: false`, the row's meaning is the receipt's `<status> (<stop_reason>)`. On exit `0` that is a park or a red suite, e.g. `incomplete (outcome)` (CBN-372). On exit `3` that is an incomplete denied scope that would otherwise read `nothing eligible`, e.g. `incomplete (denied)` (CBN-468).
+
+SIGINT, SIGHUP or SIGTERM to the fleet forwards SIGTERM once to each running child, so a `kill` of the fleet alone still gets every child's receipt (CBN-430, CBN-508).
+
+## Fleet boundary — Fleet HQ reader and provenance notes (CBN-498)
+
+Context relocated from CONTRACT; current rules remain there. Unlinked section references and positional wording refer to the original CONTRACT context.
+
+**Fleet HQ's run-store reader (NAT-293).** It reads files, not `/api/stats`, skips unreadable records, and treats v1 missing suite as unmeasured. Since CBN-258, new records omit `hermes_verdict_code`; `external_review` is its successor.
+
+**Where the `register` batch comes from (NAT-326).** Fleet HQ's `docs/FLEET-ARCHITECTURE.md` §"One-way fact flow" names an *owner-CLI batch* as one form of its operator-confirmed fleet recipe.
+
+**Where the template surfaces are listed (CBN-235).** Upstream `docs/EXTERNAL-AGENTS.md` §"Stable surfaces for callers" lists these headings/labels (v5.33.0).
+
+**Name collisions.** The two never answer the same question, so a reader who merges a pair gets a wrong answer rather than a vague one.
+
+## Status UI — rendering rationale (CBN-498)
+
+Context relocated from CONTRACT; current rules remain there. Unlinked section references and positional wording refer to the original CONTRACT context.
+
+- **Follow-ups before new rows.** A proposal is what the worker said, a new row is what it wrote into the target PLAN. Both rows are omitted whole when the record carries neither, so a quiet run's panel is byte-identical to before.
+- **The Hermes verdict code row and chip tag (CBN-181)** exist so a `degraded` review is never indistinguishable from a full one on the page.
+- **Rows omitted, not dashed (CBN-439)**, so a run that never measured a field reads the same as before it existed.
+- **Second precision below the hour**, so fleet medians reconcile with the per-run rows they aggregate.

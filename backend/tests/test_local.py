@@ -399,7 +399,7 @@ def test_send_refuses_reuse_after_the_process_exits(tmp_path: Path) -> None:
     assert "one task, one session" in str(excinfo.value)
 
 
-def test_send_on_an_unknown_session_is_a_worker_error(tmp_path: Path) -> None:  # noqa: ARG001
+def test_send_on_an_unknown_session_is_a_worker_error(tmp_path: Path) -> None:
     worker = _worker()
     ghost = Session(session_name="never-launched", terminal_id="never-launched")
     with pytest.raises(WorkerError):
@@ -511,7 +511,7 @@ def test_shutdown_kills_the_group_when_the_grace_wait_is_interrupted(
     propagates: the session is already popped, so nothing could reach it later."""
     proc = FakeProc(code=None, stubborn=True)
 
-    def interrupted(timeout: float | None = None) -> int:  # noqa: ARG001
+    def interrupted(timeout: float | None = None) -> int:
         raise KeyboardInterrupt
 
     proc.wait = interrupted
@@ -569,7 +569,7 @@ def test_shutdown_treats_killpg_eperm_as_group_gone(
     proc = FakeProc(code=code, wait_forever=True)
     signals: list[int] = []
 
-    def eperm_killpg(pgid: int, sig: int) -> None:  # noqa: ARG001
+    def eperm_killpg(pgid: int, sig: int) -> None:
         signals.append(sig)
         raise PermissionError(1, "Operation not permitted")
 
@@ -678,16 +678,16 @@ def test_shutdown_closes_the_log_even_while_a_tee_thread_is_still_draining(
         def poll(self) -> int | None:
             return 0
 
-        def wait(self, timeout: float | None = None) -> int:  # noqa: ARG002
+        def wait(self, timeout: float | None = None) -> int:
             return 0
 
-    def _fake_killpg(pgid: int, sig: int) -> None:  # noqa: ARG001
+    def _fake_killpg(pgid: int, sig: int) -> None:
         return
 
     def spawn(
-        argv: Sequence[str],  # noqa: ARG001
-        cwd: Path,  # noqa: ARG001
-        log_path: Path | None = None,  # noqa: ARG001
+        argv: Sequence[str],
+        cwd: Path,
+        log_path: Path | None = None,
     ) -> subprocess.Popen[bytes]:
         return cast(subprocess.Popen[bytes], proc)
 
@@ -736,7 +736,7 @@ def test_shutdown_kills_the_whole_process_group_of_a_real_worker() -> None:
     holder: dict[str, subprocess.Popen[bytes]] = {}
 
     def spawn(
-        argv: Sequence[str],  # noqa: ARG001
+        argv: Sequence[str],
         cwd: Path,
         log_path: Path | None = None,
     ) -> subprocess.Popen[bytes]:
@@ -834,6 +834,20 @@ def test_default_spawn_strips_malloc_stack_logging_keys_from_the_child_env(
     assert child_env[ENV_HOME] == str(tmp_path / "home")
 
 
+def test_default_spawn_marks_the_child_as_in_worker(tmp_path: Path) -> None:
+    """CBN-524: every spawned worker carries the marker that makes a nested
+    `caobunga run` / `fleet` refuse."""
+    from caobunga.local import _default_spawn
+    from caobunga.worker import ENV_IN_WORKER
+
+    code = f"import os; print(os.environ[{ENV_IN_WORKER!r}])"
+    proc = _default_spawn(
+        [sys.executable, "-c", code], tmp_path, tmp_path / "spawn.log", home=tmp_path / "home"
+    )
+    out, _ = proc.communicate(timeout=10)
+    assert out.decode().strip() == "1"
+
+
 def test_default_spawn_reports_a_missing_binary(tmp_path: Path) -> None:
     from caobunga.local import _default_spawn
 
@@ -896,7 +910,7 @@ def test_send_tees_stdout_and_stderr_to_the_log_path(tmp_path: Path) -> None:
     """
 
     def spawn(
-        argv: Sequence[str],  # noqa: ARG001
+        argv: Sequence[str],
         cwd: Path,
         log_path: Path | None = None,
     ) -> subprocess.Popen[bytes]:
@@ -935,9 +949,9 @@ def test_send_keeps_a_bounded_ordered_tail_per_stream(tmp_path: Path) -> None:
     script = "; ".join(f"echo e{i} >&2" for i in range(TAIL_LINES + 2)) + "; echo >&2; echo o"
 
     def spawn(
-        argv: Sequence[str],  # noqa: ARG001
+        argv: Sequence[str],
         cwd: Path,
-        log_path: Path | None = None,  # noqa: ARG001
+        log_path: Path | None = None,
     ) -> subprocess.Popen[bytes]:
         return subprocess.Popen(  # noqa: S603
             ["/bin/sh", "-c", script],
@@ -1313,6 +1327,20 @@ def test_compact_passes_non_json_lines_through_to_the_tail() -> None:
     assert compact_stream_line("[" * 100_000) == ([], ["[" * 100_000], [])
     assert compact_stream_line(_event(type="system", subtype="init")) == (["system: init"], [], [])
     assert compact_stream_line(_event(type="mystery")) == (["event: mystery"], [], [])
+
+
+def test_compact_drops_thinking_token_system_events_and_logs_other_subtypes() -> None:
+    """CBN-490: thinking is not progress; every other system subtype still logs."""
+    assert compact_stream_line(_event(type="system", subtype="thinking_tokens")) == ([], [], [])
+    for subtype in ("init", "task_started", "task_notification", "permission_denied"):
+        logged = compact_stream_line(_event(type="system", subtype=subtype))
+        assert logged == ([f"system: {subtype}"], [], [])
+    # An unhashable subtype still logs rather than raising out of the tee thread.
+    assert compact_stream_line(_event(type="system", subtype={"x": 1})) == (
+        ["system: {'x': 1}"],
+        [],
+        [],
+    )
 
 
 class _GatedStream:

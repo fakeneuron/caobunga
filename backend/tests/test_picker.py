@@ -32,10 +32,10 @@ def test_unknown_leftover_picks_first_installed_v1() -> None:
         _row("cursor_cli"),
     ]
     chosen = pick("medium", usage=usage)
-    assert chosen.provider == WorkerProvider.CODEX
-    assert chosen.model == resolve("medium", "codex")
+    assert chosen.provider == WorkerProvider.CLAUDE
+    assert chosen.model == resolve("medium", "claude_code")
     assert chosen.reason is PickReason.INSTALLED
-    assert chosen.why == "installed provider=codex leftover=unknown model=gpt-6.1-sol"
+    assert chosen.why == "installed provider=claude_code leftover=unknown model=opus"
 
 
 def test_skips_missing_binary_then_v1_order() -> None:
@@ -210,16 +210,17 @@ def test_live_probe_all_blocked_without_injection() -> None:
 # --- Provider allow-list (CBN-091) ---
 
 
-def test_default_order_is_codex_then_claude_then_grok() -> None:
+def test_default_order_is_claude_then_codex_then_grok() -> None:
     usage = [_row("grok_cli"), _row("claude_code"), _row("codex")]
-    assert pick("medium", usage=usage).provider == WorkerProvider.CODEX
-    assert pick("medium", usage=usage[:2]).provider == WorkerProvider.CLAUDE
-    assert pick("medium", usage=usage[:1]).provider == WorkerProvider.GROK
+    assert pick("medium", usage=usage).provider == WorkerProvider.CLAUDE
+    without_claude = [_row("grok_cli"), _row("codex")]
+    assert pick("medium", usage=without_claude).provider == WorkerProvider.CODEX
+    assert pick("medium", usage=[_row("grok_cli")]).provider == WorkerProvider.GROK
 
 
 def test_allow_list_restricts_and_orders_when_all_unknown() -> None:
     # The CBN-EPIC-9.4 case: every DUMP_ARGV is None, so PICK_ORDER would
-    # hand this to codex. The declared order must win instead.
+    # hand this to grok. The declared order must win instead.
     usage = [
         _row("grok_cli"),
         _row("claude_code"),

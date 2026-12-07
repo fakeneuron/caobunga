@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -14,7 +16,7 @@ from pydantic import ValidationError
 
 from caobunga.errors import GitUnreadable, UserError
 from caobunga.flaitron import ProjectRead, list_open_tasknotes
-from caobunga.git import DIRT_SAMPLE, commits_after, commits_since, git_dirt, git_head
+from caobunga.git import commits_after, commits_since, dirt_sample, git_dirt, git_head
 from caobunga.models import (
     CLOSURE_OUTCOMES,
     ExecutionTier,
@@ -34,7 +36,12 @@ from caobunga.models import (
     compact_utc,
     utc_now,
 )
-from caobunga.recovery import recovery_steps, registry_changed_recovery, retained_recovery
+from caobunga.recovery import (
+    baseline_unsettled,
+    recovery_steps,
+    registry_changed_recovery,
+    retained_recovery,
+)
 from caobunga.suite import suite_stops
 
 if TYPE_CHECKING:
@@ -120,9 +127,13 @@ class InvocationTrace:
     # Recovery for worktrees an earlier task in this invocation left behind.
     retained: list[str] = field(default_factory=list)
     # The main `HEAD` a suite last measured green: the baseline's, then each
-    # landed closure's. An isolated dispatch from any other `HEAD` re-measures
-    # its baseline (CBN-EPIC-450.5).
+    # landed closure's — in place, each green closure's measured `HEAD` that the
+    # worker did not move during its suite. A dispatch from any other `HEAD`
+    # re-measures its baseline (CBN-EPIC-450.5, CBN-507).
     green_sha: str | None = None
+    # In-place `HEAD` moves seen during the current dispatch's baselines, each
+    # a PLAN re-read and re-measure; past the cap the dispatch refuses (CBN-512).
+    baseline_moves: int = 0
     # The current task's receipt entry (CBN-EPIC-450.6). Settled `landed` and
     # checkpointed the moment main is fast-forwarded, so a run that dies before
     # its record is written never reads as holding unlanded work.
@@ -351,8 +362,15 @@ def running_verdicts(
     A dead pid is checked against a re-read: a run that wrote its terminal
     receipt and exited after the scan is finished, not stale.
     """
+    return _verdicts(store, store.running_invocations(project_id))
+
+
+def _verdicts(
+    store: Store, receipts: Sequence[InvocationResult]
+) -> list[tuple[InvocationResult, bool | None]]:
+    """`running_verdicts`' verdict step over receipts already scanned (CBN-475)."""
     verdicts: list[tuple[InvocationResult, bool | None]] = []
-    for receipt in store.running_invocations(project_id):
+    for receipt in receipts:
         alive = receipt_alive(receipt)
         if alive is False:
             try:
@@ -421,6 +439,116 @@ def stale_receipts(
             )
         )
     return stale
+
+
+@dataclass(frozen=True)
+class BaselineStreak:
+    """A project's unbroken run of CBN-420 baseline refusals (CBN-472).
+
+    `since` is the oldest counted refusal's start, `refusals` the count.
+    """
+
+    since: datetime
+    refusals: int
+
+
+_PROJECT_LINE = re.compile(r"^project: (\S+)$", re.MULTILINE)
+# A red / timed-out / refused baseline exits 2; a missing `just` stops at the
+# same stage but exits 5, the machine's state rather than the repo's suite.
+_RED_BASELINE_EXIT = 2
+
+
+def baseline_streaks(store: Store, project_ids: Collection[str]) -> dict[str, BaselineStreak]:
+    """Each named project's current baseline-red streak, from receipts on disk only.
+
+    Walking newest first, a receipt that stopped on a red baseline (`stop_reason:
+    baseline`, exit 2) counts, and a receipt that dispatched a task (non-empty
+    `run_records`, whatever its status) ends the walk: the gate passed for that
+    dispatch. A mid-drain red baseline does both, so the streak starts there.
+    The re-measure cap's refusal (CBN-512) is a baseline stop too, but no suite
+    was red, so it never counts, and it clears only if it dispatched (else
+    it is transparent, like the stops below).
+    Everything else — a stop before the gate (empty, denied, dirty-tree,
+    active-run, …), a missing `just`, or a `running` / `abandoned` receipt that
+    dispatched nothing — neither counts nor clears, since none of them measured
+    the suite. A project with no counted refusal is absent. Report-only;
+    skip-not-fail on a bad file.
+    """
+    wanted = set(project_ids)
+    counts: dict[str, list[datetime]] = {}
+    for stem, text in store.invocation_texts_newest_first():
+        if not wanted:
+            break
+        _tally_streak(stem, text, wanted, counts)
+    return _streaks(counts)
+
+
+def _tally_streak(
+    stem: str, text: str, wanted: set[str], counts: dict[str, list[datetime]]
+) -> None:
+    """One receipt's step of the `baseline_streaks` walk: count it, or settle its project.
+
+    `wanted` shrinks as a project's streak ends; `counts` grows with its refusals.
+    """
+    # Another project, or one already settled; then neither a refusal nor a
+    # dispatch: both skip before the parse. The parse still decides.
+    named = _PROJECT_LINE.search(text)
+    if named is None or named.group(1) not in wanted:
+        return
+    if "\nstop_reason: baseline\n" not in text and "\nrun_records: []\n" in text:
+        return
+    try:
+        receipt = InvocationResult.model_validate(yaml.safe_load(text))
+    except (yaml.YAMLError, ValidationError):
+        return
+    if receipt.receipt_id != stem or receipt.project not in wanted:
+        return
+    if (
+        receipt.stop_reason is StopReason.BASELINE
+        and receipt.legacy_exit_code == _RED_BASELINE_EXIT
+        and not baseline_unsettled(receipt.detail)
+    ):
+        counts.setdefault(receipt.project, []).append(receipt.started_at)
+    if receipt.run_records:
+        wanted.discard(receipt.project)
+
+
+def _streaks(counts: dict[str, list[datetime]]) -> dict[str, BaselineStreak]:
+    return {
+        project: BaselineStreak(since=min(starts), refusals=len(starts))
+        for project, starts in counts.items()
+    }
+
+
+@dataclass(frozen=True)
+class FleetReceiptRead:
+    """What the fleet `status` footer and the digest read from the receipts (CBN-475).
+
+    `verdicts` is `running_verdicts(store, None)`, `streaks` is `baseline_streaks`.
+    """
+
+    verdicts: list[tuple[InvocationResult, bool | None]]
+    streaks: dict[str, BaselineStreak]
+
+
+def fleet_receipt_read(store: Store, project_ids: Collection[str]) -> FleetReceiptRead:
+    """Both fleet receipt reads from one walk of the invocations directory (CBN-475).
+
+    Each receipt's text is read once and fed to the running scan and the streak
+    tally. Unlike `baseline_streaks` the walk never breaks early, since the
+    running scan has to see every receipt.
+    """
+    wanted = set(project_ids)
+    counts: dict[str, list[datetime]] = {}
+    running: list[InvocationResult] = []
+    for stem, text in store.invocation_texts_newest_first():
+        receipt = store.running_receipt(stem, text)
+        if receipt is not None:
+            running.append(receipt)
+        if wanted:
+            _tally_streak(stem, text, wanted, counts)
+    running.reverse()
+    return FleetReceiptRead(_verdicts(store, running), _streaks(counts))
 
 
 def reconcile_stale(
@@ -514,9 +642,8 @@ def _echo_stale(
     if stale.tree is None:
         tree = "tree unreadable"
     else:
-        sample = "; ".join(line.strip() for line in stale.tree[:DIRT_SAMPLE])
-        more = f" (+{len(stale.tree) - DIRT_SAMPLE} more)" if len(stale.tree) > DIRT_SAMPLE else ""
-        tree = f"tree {len(stale.tree)} file(s)" + (f" ({sample}{more})" if sample else "")
+        sample = f" ({dirt_sample(stale.tree)})" if stale.tree else ""
+        tree = f"tree {len(stale.tree)} file(s){sample}"
     if stale.tasknote_status is not None:
         note = f"tasknote {stale.tasknote_path} ({stale.tasknote_status})"
     else:

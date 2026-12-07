@@ -127,3 +127,16 @@ class ReceiptUnwritten(UserError):
         super().__init__("\n".join(lines), exit_code=4)
         self.reason = reason
         self.record = record
+
+
+class RunInterrupted(KeyboardInterrupt):
+    """An interrupt that unwound a run after it wrote a run record (CBN-502).
+
+    Still a `KeyboardInterrupt`, so every existing catch keeps working. `record`
+    is the last run record written, for the CLI to dump before it exits 130 as
+    it does a `ReportError`'s.
+    """
+
+    def __init__(self, record: RunRecord) -> None:
+        super().__init__(record)
+        self.record = record

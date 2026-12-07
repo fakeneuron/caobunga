@@ -3,7 +3,7 @@
 
 [project]
 name = "caobunga"
-version = "0.3.0"
+version = "0.4.0"
 description = "Multi-project Flaitron orchestrator"
 requires-python = ">=3.13"
 dependencies = [
@@ -67,7 +67,9 @@ max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 # pytest's bare `assert` is the assertion idiom; S101 bans it everywhere else.
-"tests/**" = ["S101"]
+# Fixtures requested for their side effects and stubs matching a protocol signature
+# leave arguments unused by design; ARG001/ARG002 misfire on both (CBN-EPIC-493.3).
+"tests/**" = ["S101", "ARG001", "ARG002"]
 
 # Python type gate — Fleet HQ's docs/STACK-TENDENCIES.md §"Continuous integration".
 # `standard` is pyright's own default, written explicitly to pin behaviour against

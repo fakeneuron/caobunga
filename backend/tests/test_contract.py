@@ -197,7 +197,10 @@ def _argv_table_rows(header: str, label: str) -> dict[str, str]:
 # §Worker interface `RECIPES` table is deliberately a narrower subset
 # (CONTRACT §Worker interface → `local`) and is out of scope here.
 PROVIDER_SITES = (
-    ("Usage adapters canonical list", r"v1 providers \(CAO tokens, stable order\):([^.]+)\."),
+    (
+        "Usage adapters canonical list",
+        r"v1 providers \(worker-provider tokens, stable order\):([^.]+)\.",
+    ),
     ("Task-class model-map table header", r"^\| class \|(.+)\|$"),
 )
 
@@ -312,6 +315,12 @@ SPEC_PIN_SITE = (
     "Flaitron reader SPEC version pin",
     r"\*\*pinned at (v[\d][^*]*)\*\* via the `\.flaitron/core` submodule",
 )
+# CONTRACT §"Run record" quotes the version Flaitron's park-reason codes were read
+# at (CBN-476). Hand-moved at each bump, so it is held to the same SPEC.md line.
+PARK_REASON_PIN_SITE = (
+    "Park-reason code set SPEC version",
+    r"Flaitron's\s+codes\s+at\s+the\s+pinned\s+SPEC\s+version\s+\((v[\d][^)]*)\)",
+)
 SPEC_VERSION_SITE = (
     "SPEC.md version declaration",
     r"^\*\*Version:\*\* (v[\d][^\s]*)\s*$",
@@ -337,9 +346,10 @@ ENUM_TABLES = (
     ),
 )
 
-# `0` (success) and `1` (unexpected) are not carried by any exception class,
-# so only the error codes are comparable to `errors.*`.
-NON_ERROR_EXIT_CODES = {0, 1}
+# `0` (success), `1` (unexpected) and `130` (interrupted — `cli.run` raises it
+# on `KeyboardInterrupt`, CBN-500) are not carried by any exception class, so
+# only the error codes are comparable to `errors.*`.
+NON_ERROR_EXIT_CODES = {0, 1, 130}
 
 
 def _error_instances() -> list[errors.UserError]:
@@ -713,6 +723,17 @@ def test_contract_degraded_continue_prompt_matches_loop() -> None:
     )
 
 
+def _declared_spec_version() -> str:
+    """The `**Version:**` line of the vendored SPEC.md, asserted to be the only one."""
+    version_label, version_pattern = SPEC_VERSION_SITE
+    found = re.findall(version_pattern, SPEC_PATH.read_text(encoding="utf-8"), re.MULTILINE)
+    assert len(found) == 1, (
+        f"{SPEC_PATH.name}: expected exactly one {version_label}, "
+        f"found {len(found)}. Re-anchor the pattern in this test."
+    )
+    return found[0]
+
+
 @needs_flaitron
 def test_contract_flaitron_spec_pin_matches_submodule() -> None:
     """CONTRACT's parse-contract pin vs. the SPEC version actually vendored.
@@ -733,19 +754,33 @@ def test_contract_flaitron_spec_pin_matches_submodule() -> None:
     pin_label, pin_pattern = SPEC_PIN_SITE
     cited = _sole_match(pin_pattern, pin_label)
 
-    version_label, version_pattern = SPEC_VERSION_SITE
-    spec = SPEC_PATH.read_text(encoding="utf-8")
-    declared = re.findall(version_pattern, spec, re.MULTILINE)
-    assert len(declared) == 1, (
-        f"{SPEC_PATH.name}: expected exactly one {version_label}, "
-        f"found {len(declared)}. Re-anchor the pattern in this test."
-    )
+    declared = _declared_spec_version()
 
-    assert cited == declared[0], (
+    assert cited == declared, (
         f'{CONTRACT_PATH.name} §"Flaitron reader" pins the task-line grammar at '
-        f"{cited}, but {SPEC_PATH.name} declares {declared[0]}. Re-read "
+        f"{cited}, but {SPEC_PATH.name} declares {declared}. Re-read "
         '§"Task-line format", confirm flaitron.TASK_LINE still covers it, '
         "then move the pin."
+    )
+
+
+@needs_flaitron
+def test_contract_park_reason_version_matches_submodule() -> None:
+    """CBN-476: the park-reason code-set citation moves with the pin, not after it.
+
+    `test_contract_flaitron_spec_pin_matches_submodule` guards the task-line
+    pin; this version string sits in a different paragraph, is moved by hand at
+    the same bump, and nothing else read it.
+    """
+    pin_label, pin_pattern = PARK_REASON_PIN_SITE
+    cited = _sole_match(pin_pattern, pin_label)
+
+    declared = _declared_spec_version()
+
+    assert cited == declared, (
+        f"{CONTRACT_PATH.name} cites Flaitron's park-reason codes at {cited}, but "
+        f"{SPEC_PATH.name} declares {declared}. Re-read SPEC/blocked.md's code set, "
+        "update the list and the citation together."
     )
 
 

@@ -4,8 +4,9 @@ import errno
 import os
 import shlex
 import subprocess
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from click.testing import CliRunner
@@ -16,12 +17,15 @@ import caobunga as caobunga_pkg
 import caobunga.cli as cli_module
 import caobunga.invocation as invocation_module
 import caobunga.status_render as status_render
+import caobunga.store as store_module
 from caobunga.cli import cli
-from caobunga.errors import ReceiptUnwritten, ReportError
+from caobunga.errors import ReceiptUnwritten, ReportError, RunInterrupted
 from caobunga.flaitron import (
     PARK_UNCOMMITTED,
     Coverage,
     Denial,
+    PlanPriority,
+    PlanTask,
     TriageClass,
     parse_plan,
     seeded_line,
@@ -39,13 +43,16 @@ from caobunga.models import (
     Outcome,
     RegistryRecord,
     RunRecord,
+    StopReason,
+    compact_utc,
     utc_now,
 )
+from caobunga.picker import Pick, PickReason
 from caobunga.pins import PinReport
-from caobunga.status_render import dump_run_record, format_pins
+from caobunga.status_render import baseline_off_queue, dump_run_record, format_pins
 from caobunga.store import Store
 from caobunga.suite_verbs import FitnessResult
-from caobunga.worker import ENV_WORKER
+from caobunga.worker import ENV_IN_WORKER, ENV_WORKER
 
 _FIT_RESULT = FitnessResult(fit=True, present=("test", "lint", "typecheck"))
 
@@ -81,7 +88,7 @@ def test_version_omits_reinstall_hint_on_snapshot(monkeypatch: pytest.MonkeyPatc
     assert "reinstall" not in result.output
 
 
-def test_status_source_line_editable(monkeypatch: pytest.MonkeyPatch, caobunga_home: Path) -> None:  # noqa: ARG001
+def test_status_source_line_editable(monkeypatch: pytest.MonkeyPatch, caobunga_home: Path) -> None:
     """Fleet `status` prints an editable `source:` line above the table, no reinstall hint."""
     editable = ("editable", Path("/repo/backend/caobunga"))
     monkeypatch.setattr(cli_module, "install_provenance", lambda: editable)
@@ -93,7 +100,7 @@ def test_status_source_line_editable(monkeypatch: pytest.MonkeyPatch, caobunga_h
 
 def test_status_source_line_snapshot_carries_reinstall_hint(
     monkeypatch: pytest.MonkeyPatch,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """Fleet `status` under a stale snapshot install names the fix, not just the symptom."""
     snapshot = ("snapshot", Path("/venv/caobunga"))
@@ -106,7 +113,7 @@ def test_status_source_line_snapshot_carries_reinstall_hint(
 
 def test_status_source_line_names_a_missing_hook(
     monkeypatch: pytest.MonkeyPatch,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """Fleet `status` affixes `hook: missing` when this install has no `hooks.py`."""
     editable = ("editable", Path("/repo/backend/caobunga"))
@@ -168,7 +175,7 @@ def test_register_explicit_id_and_tier(tmp_path: Path, caobunga_home: Path) -> N
 
 def test_register_reports_suite_fitness_without_refusing(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """Report-only (CBN-215): a repo with no justfile still registers cleanly."""
     repo = tmp_path / "webapp"
@@ -180,7 +187,7 @@ def test_register_reports_suite_fitness_without_refusing(
 
 def test_register_warns_when_park_does_not_commit(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """Warn, never refuse (CBN-459): a pin with no committing park still registers."""
     repo = tmp_path / "webapp"
@@ -192,7 +199,7 @@ def test_register_warns_when_park_does_not_commit(
 
 def test_register_quiet_when_park_commits(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """Through the real probe: the conftest pin carries the `Lone-park commit` step."""
     repo = tmp_path / "webapp"
@@ -205,7 +212,7 @@ def test_register_quiet_when_park_commits(
 
 def test_register_reports_suite_fitness_when_fit(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tmp_path / "webapp"
@@ -217,7 +224,7 @@ def test_register_reports_suite_fitness_when_fit(
     assert "suite-fitness: fit — test/lint/typecheck recipes present" in result.output
 
 
-def test_register_illegal_basename_requires_id(tmp_path: Path, caobunga_home: Path) -> None:  # noqa: ARG001
+def test_register_illegal_basename_requires_id(tmp_path: Path, caobunga_home: Path) -> None:
     repo = tmp_path / "123nope"
     repo.mkdir()
     result = _runner().invoke(cli, ["register", str(repo)])
@@ -225,13 +232,13 @@ def test_register_illegal_basename_requires_id(tmp_path: Path, caobunga_home: Pa
     assert "pass --id" in result.output
 
 
-def test_register_missing_path_is_usage_error(tmp_path: Path, caobunga_home: Path) -> None:  # noqa: ARG001
+def test_register_missing_path_is_usage_error(tmp_path: Path, caobunga_home: Path) -> None:
     result = _runner().invoke(cli, ["register", str(tmp_path / "missing")])
     assert result.exit_code == 2
     assert "does not exist" in result.output
 
 
-def test_register_file_not_directory(tmp_path: Path, caobunga_home: Path) -> None:  # noqa: ARG001
+def test_register_file_not_directory(tmp_path: Path, caobunga_home: Path) -> None:
     target = tmp_path / "a-file"
     target.write_text("nope", encoding="utf-8")
     result = _runner().invoke(cli, ["register", str(target)])
@@ -295,7 +302,7 @@ def test_register_provider_model_pin(tmp_path: Path, caobunga_home: Path) -> Non
     assert updated.model is None
 
 
-def test_register_model_requires_provider(tmp_path: Path, caobunga_home: Path) -> None:  # noqa: ARG001
+def test_register_model_requires_provider(tmp_path: Path, caobunga_home: Path) -> None:
     repo = tmp_path / "app"
     repo.mkdir()
     result = _runner().invoke(cli, ["register", str(repo), "--model", "grok-4.6"])
@@ -339,7 +346,7 @@ def test_register_providers_normalizes_order_and_duplicates(
 
 def test_register_providers_unknown_token_is_usage_error(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     repo = tmp_path / "app"
     repo.mkdir()
@@ -350,7 +357,7 @@ def test_register_providers_unknown_token_is_usage_error(
 
 def test_register_provider_and_providers_are_mutually_exclusive(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     repo = tmp_path / "app"
     repo.mkdir()
@@ -502,7 +509,7 @@ def test_same_path_new_id_allowed(tmp_path: Path, caobunga_home: Path) -> None:
     assert ids == {"app", "alias"}
 
 
-def test_projects_and_status_empty(caobunga_home: Path) -> None:  # noqa: ARG001
+def test_projects_and_status_empty(caobunga_home: Path) -> None:
     listed = _runner().invoke(cli, ["projects"])
     assert listed.exit_code == 0
     fleet = _runner().invoke(cli, ["status"])
@@ -606,6 +613,109 @@ def test_fleet_status_appends_the_park_reason_to_a_blocked_outcome(
     fleet = runner.invoke(cli, ["status"])
     assert fleet.exit_code == 0
     assert "blocked (visual-confirm)" in fleet.output
+
+
+STALE_PARK_PLAN = """# sample
+
+## High
+
+- [ ] **CBN-002** [medium] | open — still open.
+
+## Completed
+
+- [x] **CBN-001** [medium] | parked — Completed 2026-11-18.
+"""
+
+
+def _parked_run(store: Store, task_id: str) -> None:
+    store.write_run(
+        RunRecord(
+            project="webapp",
+            task_id=task_id,
+            outcome=Outcome.BLOCKED,
+            closed_at=utc_now(),
+            summary="parked",
+            park_reason="visual-confirm",
+        )
+    )
+
+
+def test_stale_park_reads_closed_when_the_row_is_since_ticked(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-491: a park the operator closed attended no longer reads as a live block."""
+    repo = _flaitron_repo(tmp_path, STALE_PARK_PLAN)
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _parked_run(Store(caobunga_home), "CBN-001")
+
+    fleet = runner.invoke(cli, ["status"])
+    assert fleet.exit_code == 0
+    assert "blocked (visual-confirm) → closed" in fleet.output
+
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert one.exit_code == 0
+    assert "last outcome: blocked (visual-confirm) → closed" in one.output
+
+
+def test_stale_park_keeps_the_park_while_the_row_is_open(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    repo = _flaitron_repo(tmp_path, STALE_PARK_PLAN)
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _parked_run(Store(caobunga_home), "CBN-002")
+
+    fleet = runner.invoke(cli, ["status"])
+    assert "blocked (visual-confirm)" in fleet.output
+    assert "→ closed" not in fleet.output
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert "last outcome:" not in one.output
+
+
+def test_stale_park_keeps_the_park_on_an_unreadable_plan(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """No PLAN read leaves the record's own verdict on both forms."""
+    repo = tmp_path / "webapp"
+    repo.mkdir()
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _parked_run(Store(caobunga_home), "CBN-001")
+
+    fleet = runner.invoke(cli, ["status"])
+    assert "blocked (visual-confirm)" in fleet.output
+    assert "→ closed" not in fleet.output
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert one.exit_code == 0
+    assert "last outcome:" not in one.output
+
+
+def test_stale_park_keeps_the_park_when_the_row_is_absent(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """A row rotated into PLAN-ARCHIVE.md is absent from the read — never assumed closed."""
+    repo = _flaitron_repo(tmp_path, STALE_PARK_PLAN)
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _parked_run(Store(caobunga_home), "CBN-099")
+
+    fleet = runner.invoke(cli, ["status"])
+    assert "blocked (visual-confirm)" in fleet.output
+    assert "→ closed" not in fleet.output
+
+
+def test_park_closed_ignores_a_non_park_outcome() -> None:
+    tasks = [PlanTask(task_id="CBN-001", completed=True, priority=PlanPriority.HIGH)]
+    closed = RunRecord(
+        project="webapp",
+        task_id="CBN-001",
+        outcome=Outcome.FAILED,
+        closed_at=utc_now(),
+        summary="failed",
+    )
+    assert not status_render.park_closed(closed, tasks)
+    assert status_render.outcome_cell(closed, tasks) == "failed"
 
 
 def test_fleet_status_outcome_column_carries_no_affix_with_no_park_reason(
@@ -729,7 +839,7 @@ def _flaitron_repo(tmp_path: Path, plan: str) -> Path:
     return repo
 
 
-def test_status_reports_marker_coverage_on_both_forms(tmp_path: Path, caobunga_home: Path) -> None:  # noqa: ARG001
+def test_status_reports_marker_coverage_on_both_forms(tmp_path: Path, caobunga_home: Path) -> None:
     """Fleet form tallies; detail form names the ids an operator would seed."""
     repo = _flaitron_repo(tmp_path, COVERAGE_PLAN)
     runner = _runner()
@@ -749,7 +859,7 @@ def test_status_reports_marker_coverage_on_both_forms(tmp_path: Path, caobunga_h
     assert "CBN-001" not in one.output
 
 
-def test_status_flags_unparsed_rows_on_both_forms(tmp_path: Path, caobunga_home: Path) -> None:  # noqa: ARG001
+def test_status_flags_unparsed_rows_on_both_forms(tmp_path: Path, caobunga_home: Path) -> None:
     """A grammar-dropped row (CBN-115) is flagged in the fleet cell and named in detail."""
     dropped = "- [ ] **CBN-010** [xheavy] [!unattended] | dropped — bang-shape."
     plan = COVERAGE_PLAN + dropped + "\n"
@@ -779,7 +889,7 @@ SEEDING_PLAN = """# sample
 
 def test_status_shows_where_each_denied_row_is_and_what_it_should_say(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """The detail block is a seeding worklist, not a list of ids (CBN-119.3).
 
@@ -796,11 +906,14 @@ def test_status_shows_where_each_denied_row_is_and_what_it_should_say(
     assert "line 5  CBN-020" in one.output
     assert "now:  - [ ] **CBN-020** [medium]🧩" in one.output
     assert "seed: - [ ] **CBN-020** [medium]🧩 [unattended]" in one.output
+    # CBN-481: the reader emits no `obvious` row, so the paste block is only the note.
+    assert "needs-judgment row(s) not in this seed block" in one.output
+    assert "sed -i.bak" not in one.output
 
 
 def test_status_offers_no_seed_line_where_insertion_would_break_the_row(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """CBN-022 has no `[model]`, so a suggestion would be captured as one."""
     repo = _flaitron_repo(tmp_path, SEEDING_PLAN)
@@ -816,7 +929,7 @@ def test_status_offers_no_seed_line_where_insertion_would_break_the_row(
 
 def test_status_elides_a_long_row_so_the_placement_stays_visible(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """A real description runs hundreds of characters; the edit is at the head.
 
@@ -882,10 +995,7 @@ def _extract_seed_script(output: str) -> str:
     return "\n".join(script_lines)
 
 
-def test_seed_block_pastes_safely_onto_an_indented_epic_child(
-    tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
-) -> None:
+def test_seed_block_pastes_safely_onto_an_indented_epic_child(tmp_path: Path) -> None:
     """CBN-157: the paste-ready `sed` block is idempotent and indentation-proof.
 
     The first hand-written `sed` in the fleet-wide seeding pass this task is
@@ -896,18 +1006,16 @@ def test_seed_block_pastes_safely_onto_an_indented_epic_child(
     """
     plan = "## High\n\n  - [ ] **CBN-401.2** [medium] | child — an indented epic child.\n"
     repo = _flaitron_repo(tmp_path, plan)
-    runner = _runner()
-    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
-
-    out = runner.invoke(cli, ["status", "webapp"])
-    assert out.exit_code == 0
-    script = _extract_seed_script(out.output)
+    # The reader no longer emits `obvious` (CBN-361), and the block seeds only that
+    # class (CBN-481); inject it so the paste contract stays tested.
+    output = "\n".join(status_render.format_seed_block(_obvious_coverage(plan), str(repo)))
+    script = _extract_seed_script(output)
     assert script, "expected a paste-ready seed block for CBN-401.2"
     # CBN-355: the commit hint carries `-m`, so pasting it opens no editor.
-    assert 'commit -m "chore: seed [unattended] markers" -- .flaitron/PLAN.md' in out.output
+    assert 'commit -m "chore: seed [unattended] markers" -- .flaitron/PLAN.md' in output
     # CBN-359: the hint names the real path (quoted), not a literal `<path>` placeholder.
-    assert f"git -C {shlex.quote(str(repo))} commit -m" in out.output
-    assert "git -C <path>" not in out.output
+    assert f"git -C {shlex.quote(str(repo))} commit -m" in output
+    assert "git -C <path>" not in output
     # BSD's `sed -i ''` (space-separated empty suffix) is a portability trap:
     # GNU sed has no detached `-i` argument, so it reads the empty string as
     # the script and the real script as an unopenable filename (caught in CI,
@@ -930,6 +1038,39 @@ def test_seed_block_pastes_safely_onto_an_indented_epic_child(
     assert reparsed[0].unattended
 
 
+# A `#` comment, so pasting the whole block into a shell never runs the note.
+_LEFT_OUT_NOTE = "  # 1 needs-judgment row(s) not in this seed block; read their triage: line"
+
+
+def test_seed_block_lists_only_obvious_rows_and_counts_the_rest() -> None:
+    """CBN-481: a needs-judgment row is left out of the paste block and counted in a note."""
+    plan = "## High\n\n- [ ] **CBN-1** [light] | one — x.\n- [ ] **CBN-2** [light] | two — y.\n"
+    coverage = _obvious_coverage(plan)
+    coverage.denials[1].triage = TriageClass.NEEDS_JUDGMENT
+    out = "\n".join(status_render.format_seed_block(coverage, "repo"))
+    assert "**CBN-1**" in out
+    assert "**CBN-2**" not in out
+    assert out.endswith(_LEFT_OUT_NOTE)
+
+
+def test_seed_block_with_no_obvious_row_is_only_the_note() -> None:
+    plan = "## High\n\n- [ ] **CBN-1** [light] | one — x.\n"
+    coverage = _obvious_coverage(plan)
+    coverage.denials[0].triage = TriageClass.NEEDS_JUDGMENT
+    assert status_render.format_seed_block(coverage, "repo") == [_LEFT_OUT_NOTE]
+
+
+def test_seed_block_adds_no_note_for_a_row_with_no_seed_line() -> None:
+    denial = Denial(
+        task_id="CBN-1",
+        reason="parked — x",
+        text="x",
+        seeded_line=None,
+        triage=TriageClass.NEEDS_JUDGMENT,
+    )
+    assert status_render.format_seed_block(Coverage(denials=[denial]), "repo") == []
+
+
 FLEET_SEED_PLAN = """## High
 
 - [ ] **{p}-001** [medium] | plain — a marker suffices.
@@ -947,7 +1088,7 @@ def _named_repo(tmp_path: Path, name: str, plan: str) -> Path:
 
 def test_fleet_seed_omits_a_keyword_miss(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """CBN-361: a clause 3 keyword miss is not obvious, so `--seed` does not list it.
 
@@ -982,7 +1123,7 @@ def test_fleet_seed_omits_a_keyword_miss(
 
 def test_fleet_seed_states_none_and_names_unreadable_repos(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """CBN-125's rule: "nothing to seed" and "could not read" never look alike."""
     clean = _named_repo(tmp_path, "clean", "## High\n\n- [ ] **CC-001** [heavy] | weighty — x.\n")
@@ -1000,7 +1141,7 @@ def test_fleet_seed_states_none_and_names_unreadable_repos(
 
 def test_fleet_seed_is_a_usage_error_on_the_detail_form(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     repo = _flaitron_repo(tmp_path, COVERAGE_PLAN)
     runner = _runner()
@@ -1109,7 +1250,7 @@ before the rows exist.
 
 def test_status_warns_when_a_row_reads_as_blocked_but_parsed_no_clause(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """CBN-128: the worklist said *where* to seed and was silent on *whether*.
 
@@ -1131,7 +1272,7 @@ def test_status_warns_when_a_row_reads_as_blocked_but_parsed_no_clause(
 
 def test_status_warning_spends_its_budget_on_the_clause_not_the_decorations(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """The tail signal appears without costing the head one (CBN-119.3 preserved).
 
@@ -1159,7 +1300,7 @@ def test_status_warning_spends_its_budget_on_the_clause_not_the_decorations(
 
 def test_status_still_offers_the_seed_line_beside_the_warning(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """Report-only: Caobunga does not decide a producer's sentence means blocked.
 
@@ -1178,7 +1319,7 @@ def test_status_still_offers_the_seed_line_beside_the_warning(
 
 def test_status_adds_no_warning_to_a_row_with_a_parsed_clause(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """Its `deny:` reason already says `blocked` — the warning would only repeat it."""
     plan = BLIND_SEED_PLAN.replace("Blocked on [[CBN-050]]", "Blocked by [[CBN-050]]")
@@ -1258,6 +1399,75 @@ def test_status_states_an_intact_cohort_rather_than_going_quiet(
     assert "drifted" not in runner.invoke(cli, ["status"]).output
 
 
+def test_status_does_not_count_a_closed_baseline_row_as_dispatching(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-467: a baseline row that closed since the run is not "still dispatching"."""
+    plan = DRIFTED_PLAN.replace("- [ ] **CBN-001**", "- [x] **CBN-001**")
+    repo = _flaitron_repo(tmp_path, plan)
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _baseline(caobunga_home, ["CBN-001", "CBN-002"])
+
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert one.exit_code == 0
+    assert "all 2 row(s)" not in one.output
+    assert "drift: none — 1 of 2 row(s) marked at the last run" in one.output
+    assert "still dispatch; 1 do not: CBN-001 (completed)" in one.output
+
+
+def test_status_does_not_count_a_retained_baseline_row_as_dispatching(
+    tmp_path: Path, caobunga_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CBN-467: a baseline row held on a retained `wt-<ID>` is named, not counted."""
+    plan = DRIFTED_PLAN.replace("**CBN-001** [medium] |", "**CBN-001** [medium] [unattended] |")
+    repo = _flaitron_repo(tmp_path, plan)
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _baseline(caobunga_home, ["CBN-001", "CBN-002"])
+    monkeypatch.setattr("caobunga.cli.report_retained", lambda _record: {"CBN-001"})
+
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert one.exit_code == 0
+    assert "drift: none — 1 of 2 row(s)" in one.output
+    assert "1 do not: CBN-001 (retained)" in one.output
+
+
+def test_status_names_off_queue_rows_beside_real_drift(tmp_path: Path, caobunga_home: Path) -> None:
+    """A row that left the PLAN is reported next to, not inside, the drifted count."""
+    repo = _flaitron_repo(tmp_path, DRIFTED_PLAN)
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _baseline(caobunga_home, ["CBN-001", "CBN-002", "CBN-009"])
+
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert one.exit_code == 0
+    assert "drift: 1 of 3 row(s) marked at the last run" in one.output
+    assert "not drift, also not dispatching: CBN-009 (not in PLAN)" in one.output
+
+
+def test_baseline_off_queue_names_each_membership_reason() -> None:
+    """The reason is the head of `queue_denial`'s text, so pin every membership dimension."""
+    plan = """# sample
+
+## High
+
+- [ ] **CBN-EPIC-9** [heavy] | epic — tracking row.
+- [ ] **CBN-005** [medium] [unattended] | open — still queued.
+
+## Future Opportunities
+
+- [ ] **CBN-006** [medium] | parked — outside the launch buckets.
+"""
+    tasks = parse_plan(plan)
+    baseline = ["CBN-EPIC-9", "CBN-005", "CBN-006", "CBN-404"]
+    assert baseline_off_queue(tasks, baseline, (), []) == [
+        "CBN-EPIC-9 (parent-epic)",
+        "CBN-006 (bucket)",
+        "CBN-404 (not in PLAN)",
+    ]
+
+
 def test_status_says_when_there_is_no_baseline_to_diff_against(
     tmp_path: Path, caobunga_home: Path
 ) -> None:
@@ -1278,7 +1488,7 @@ def test_status_says_when_there_is_no_baseline_to_diff_against(
 
 def test_status_coverage_is_unreadable_for_a_non_flaitron_path(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """A registered path with no PLAN costs the figure, not the command."""
     repo = tmp_path / "webapp"
@@ -1322,7 +1532,7 @@ def _git_flaitron_repo(tmp_path: Path, plan: str) -> Path:
 
 def test_status_reports_target_tree_state_on_both_forms(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """The gate's verdict, before a launch has to reveal it (CBN-130)."""
     repo = _git_flaitron_repo(tmp_path, TREE_PLAN)
@@ -1341,7 +1551,7 @@ def test_status_reports_target_tree_state_on_both_forms(
 
 def test_status_names_the_coupling_between_the_seeded_row_and_foreign_dirt(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """The finding, rendered (CBN-123 F3 → CBN-130).
 
@@ -1374,7 +1584,7 @@ def test_status_names_the_coupling_between_the_seeded_row_and_foreign_dirt(
 
 def test_status_distinguishes_an_unreadable_tree_from_a_clean_one(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     """CBN-125's rule, applied to the third state: never render silence."""
     repo = _flaitron_repo(tmp_path, TREE_PLAN)  # a Flaitron project, not a git repo
@@ -1395,10 +1605,85 @@ def _running_receipt(store: Store, project: str, pid: int | None) -> InvocationR
     return trace.result
 
 
+def _finished_receipt(
+    store: Store,
+    project: str,
+    at: datetime,
+    stop: StopReason,
+    *,
+    status: InvocationStatus = InvocationStatus.REFUSED,
+    run_records: list[str] | None = None,
+    exit_code: int | None = None,
+) -> InvocationResult:
+    """A terminal receipt started at `at`, named by its start like a real one (CBN-472)."""
+    successful = status in {InvocationStatus.COMPLETE, InvocationStatus.EMPTY}
+    if exit_code is None:
+        exit_code = 0 if successful else 2
+    receipt = InvocationResult(
+        invocation_id=compact_utc(at),
+        receipt_id=f"{compact_utc(at)}-{uuid4().hex}",
+        project=project,
+        started_at=at,
+        finished_at=at + timedelta(minutes=1),
+        legacy_exit_code=exit_code,
+        status=status,
+        stop_reason=stop,
+        successful=successful,
+        approved_scope_finished=successful,
+        run_records=run_records or [],
+    )
+    store.write_invocation(receipt)
+    return receipt
+
+
 def _dead_pid() -> int:
     proc = subprocess.Popen(["true"])  # noqa: S607
     proc.wait()
     return proc.pid
+
+
+def _count_receipt_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The file name of every invocation receipt the store reads from here on (CBN-475).
+
+    One entry per read, so a receipt read twice shows twice.
+    """
+    reads: list[str] = []
+    original = store_module.read_text_or_none
+
+    def counting(path: Path) -> str | None:
+        if path.parent.name == "invocations":
+            reads.append(path.name)
+        return original(path)
+
+    monkeypatch.setattr(store_module, "read_text_or_none", counting)
+    return reads
+
+
+def _receipt_names(store: Store) -> list[str]:
+    return sorted(path.name for path in (store.home / "invocations").glob("*.yaml"))
+
+
+def test_status_fleet_footers_take_one_fleet_receipt_walk(
+    tmp_path: Path, caobunga_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CBN-475: the stale and baseline-red footers read the receipts in one walk, not two."""
+    repo = tmp_path / "webapp"
+    repo.mkdir()
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    store = Store(caobunga_home)
+    stale = _running_receipt(store, "webapp", _dead_pid())
+    _finished_receipt(
+        store, "webapp", datetime(2026, 11, 5, 2, 14, tzinfo=UTC), StopReason.BASELINE
+    )
+    reads = _count_receipt_reads(monkeypatch)
+
+    fleet = runner.invoke(cli, ["status"])
+
+    assert fleet.exit_code == 0, fleet.output
+    assert f"stale: webapp {stale.receipt_id}" in fleet.output
+    assert "webapp: baseline red since 2026-11-05T02:14:00Z (1 refusals)" in fleet.output
+    assert sorted(reads) == _receipt_names(store)
 
 
 def test_status_receipts_name_each_running_receipt_with_its_verdict(
@@ -1564,7 +1849,7 @@ def test_status_receipts_say_none_running_rather_than_going_quiet(
     assert "stale:" not in fleet.output
 
 
-def test_status_unknown_project(caobunga_home: Path) -> None:  # noqa: ARG001
+def test_status_unknown_project(caobunga_home: Path) -> None:
     result = _runner().invoke(cli, ["status", "nope"])
     assert result.exit_code == 2
     assert "unknown project" in result.output
@@ -1607,7 +1892,7 @@ def test_format_pins_a_clean_installed_provider_adds_no_second_line() -> None:
 
 def test_status_detail_prints_pins_lines(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CBN-166: the per-project detail gains a `pins:` block; the fleet table does not."""
@@ -1702,10 +1987,29 @@ def test_run_prints_run_record(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "sha=" not in result.output
 
 
+@pytest.mark.parametrize("verb", [["run", "app"], ["fleet"]])
+def test_dispatch_verbs_refuse_a_nested_dispatch_inside_a_worker(
+    monkeypatch: pytest.MonkeyPatch, verb: list[str]
+) -> None:
+    """CBN-524: with the worker marker set, `run` / `fleet` exit 2 before any
+    store read or launch, whatever recipe the worker is."""
+
+    def launched(*args: object, **kwargs: object) -> None:
+        raise AssertionError("dispatched inside a worker")
+
+    monkeypatch.setattr("caobunga.cli.execute_run", launched)
+    monkeypatch.setattr("caobunga.cli._store", launched)
+    monkeypatch.setenv(ENV_IN_WORKER, "1")
+    result = _runner().invoke(cli, verb)
+    assert result.exit_code == 2, result.output
+    assert f"caobunga {verb[0]} refuses inside a caobunga worker session" in result.output
+    assert ENV_IN_WORKER in result.output
+
+
 def test_run_report_error_dumps_then_exit_4(monkeypatch: pytest.MonkeyPatch) -> None:
     record = _sample_run()
 
-    def boom(*args: object, **kwargs: object) -> None:  # noqa: ARG001
+    def boom(*args: object, **kwargs: object) -> None:
         raise ReportError("card write failed", record)
 
     monkeypatch.setattr("caobunga.cli.execute_run", boom)
@@ -1729,6 +2033,98 @@ def test_run_failed_dumps_then_exit_4(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "outcome: failed" in result.output
     assert "timed out after 2s" in result.output
     assert "commit_sha:" not in result.output
+
+
+def test_run_interrupt_exits_130(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CBN-500: the receipt says `legacy_exit_code` 130; the process must agree."""
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("caobunga.cli.execute_run", interrupted)
+    result = _runner().invoke(cli, ["run", "app"])
+    assert result.exit_code == 130
+    assert "Aborted!" not in result.output
+
+
+def test_run_interrupt_dumps_last_record_then_exit_130(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CBN-502: an interrupt that carries a written record dumps it, as `ReportError` does."""
+    record = _sample_run()
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise RunInterrupted(record)
+
+    monkeypatch.setattr("caobunga.cli.execute_run", interrupted)
+    result = _runner().invoke(cli, ["run", "app"])
+    assert result.exit_code == 130
+    assert "task_id: CBN-011" in result.output
+    assert "Aborted!" not in result.output
+
+
+def test_run_interrupt_dump_failure_still_exits_130(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CBN-502: a closed stdout while dumping must not replace the 130."""
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise RunInterrupted(_sample_run())
+
+    def closed(_record: object) -> str:
+        raise BrokenPipeError
+
+    monkeypatch.setattr("caobunga.cli.execute_run", interrupted)
+    monkeypatch.setattr("caobunga.cli.dump_run_record", closed)
+    result = _runner().invoke(cli, ["run", "app"])
+    assert result.exit_code == 130
+
+
+def test_run_second_interrupt_during_dump_still_exits_130(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CBN-504: a second ^C while dumping the interrupted record must not become Click's exit 1."""
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise RunInterrupted(_sample_run())
+
+    def second_interrupt(_record: object) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("caobunga.cli.execute_run", interrupted)
+    monkeypatch.setattr("caobunga.cli.dump_run_record", second_interrupt)
+    result = _runner().invoke(cli, ["run", "app"])
+    assert result.exit_code == 130
+    assert "Aborted!" not in result.output
+
+
+def test_run_interrupt_without_record_dumps_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CBN-502: an interrupt before any run record exists prints no `run:` block."""
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("caobunga.cli.execute_run", interrupted)
+    result = _runner().invoke(cli, ["run", "app"])
+    assert result.exit_code == 130
+    assert "run:" not in result.output
+
+
+def test_run_interrupt_exit_matches_receipt(
+    tmp_path: Path, caobunga_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CBN-500: through the real receipt path, the process exit and the receipt agree on 130."""
+    from conftest import OPEN_PLAN, _git_repo, _register
+
+    store = Store(caobunga_home)
+    _register(store, _git_repo(tmp_path, OPEN_PLAN))
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    # An already-pinned loop seam, reached inside `_execute_run` under the guard.
+    monkeypatch.setattr("caobunga.loop.read_project", interrupted)
+    result = _runner().invoke(cli, ["run", "app"])
+    assert result.exit_code == 130
+    files = list((caobunga_home / "invocations").glob("*.yaml"))
+    assert len(files) == 1
+    receipt = store.load_invocation(files[0].stem)
+    assert receipt.status == "interrupted"
+    assert receipt.legacy_exit_code == 130
 
 
 @pytest.mark.parametrize("mode", [None, "local", "kubernetes"])
@@ -1762,10 +2158,17 @@ def test_run_selects_worker_inside_durable_invocation(
         monkeypatch.setenv(ENV_WORKER, mode)
     monkeypatch.setattr("caobunga.loop.select_worker", select)
     # Stop before any real worker launch while exercising selection and receipt handling.
-    monkeypatch.setattr(
-        "caobunga.launch.pick",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("no test worker")),
-    )
+    # The readiness preflight pick (CBN-513) passes; the launch loop's pick refuses.
+    picks: list[None] = []
+
+    def pick(*_args: object, **_kwargs: object) -> Pick:
+        picks.append(None)
+        if len(picks) == 1:
+            return Pick(provider="claude_code", model="m", reason=PickReason.INSTALLED, why="")
+        raise ValueError("no test worker")
+
+    monkeypatch.setattr("caobunga.launch.pick", pick)
+    monkeypatch.setattr("caobunga.usage.probe_all", lambda *_a, **_kw: [])
     result = _runner().invoke(cli, ["run", "app"])
     assert result.exit_code == 2
     files = list((caobunga_home / "invocations").glob("*.yaml"))
@@ -1781,7 +2184,7 @@ def test_run_selects_worker_inside_durable_invocation(
         assert receipt.stop_reason == "provider"
 
 
-def test_digest_empty_registry(caobunga_home: Path) -> None:  # noqa: ARG001
+def test_digest_empty_registry(caobunga_home: Path) -> None:
     result = _runner().invoke(cli, ["digest"])
     assert result.exit_code == 0, result.output
     assert result.output.startswith("# Fleet digest — ")
@@ -1789,7 +2192,7 @@ def test_digest_empty_registry(caobunga_home: Path) -> None:  # noqa: ARG001
 
 
 def test_digest_appends_model_pins_block(
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CBN-256: the CLI verb (not `format_digest`) ends with the `pins:` lines."""
@@ -1829,7 +2232,39 @@ def test_digest_prints_today_runs(tmp_path: Path, caobunga_home: Path) -> None:
     assert "**CBN-031** (`closed`) — Epic rollup writer." in result.output
 
 
-def test_run_unknown_project(caobunga_home: Path) -> None:  # noqa: ARG001
+def test_digest_days_widens_the_window(tmp_path: Path, caobunga_home: Path) -> None:
+    """CBN-492: `--days N` reaches a run from before today; dated title and bullet."""
+    repo = tmp_path / "app"
+    repo.mkdir()
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo), "--id", "app"]).exit_code == 0
+    Store(caobunga_home).write_run(
+        RunRecord(
+            project="app",
+            task_id="CBN-031",
+            outcome=Outcome.CLOSED,
+            suite=green_suite(),
+            commit_sha="a" * 40,
+            # 48 real hours is 2 local days back, or 3 across a spring-forward:
+            # outside today either way, inside a 4-day window either way.
+            closed_at=utc_now() - timedelta(days=2),
+            summary="Epic rollup writer.",
+        )
+    )
+    assert "CBN-031" not in runner.invoke(cli, ["digest"]).output
+    result = runner.invoke(cli, ["digest", "--days", "4"])
+    assert result.exit_code == 0, result.output
+    assert " … " in result.output.splitlines()[0]
+    assert "**CBN-031** (`closed`) — Epic rollup writer." in result.output
+
+
+def test_digest_days_below_one_is_a_usage_error(caobunga_home: Path) -> None:
+    for value in ("0", "3651"):
+        result = _runner().invoke(cli, ["digest", "--days", value])
+        assert result.exit_code == 2, result.output
+
+
+def test_run_unknown_project(caobunga_home: Path) -> None:
     result = _runner().invoke(cli, ["run", "nope"])
     assert result.exit_code == 2
     assert "unknown project" in result.output
@@ -1837,7 +2272,7 @@ def test_run_unknown_project(caobunga_home: Path) -> None:  # noqa: ARG001
 
 def test_run_unwritten_receipt_is_one_named_line_and_exit_4(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001 — isolates the store
+    caobunga_home: Path,  # isolates the store
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CBN-442: a full disk at the receipt write is named, not a traceback."""
@@ -1865,7 +2300,7 @@ def test_run_unwritten_receipt_still_dumps_the_last_run_record(
     """CBN-442 review: with no receipt, the record is what says what committed."""
     record = _sample_run()
 
-    def full(*args: object, **kwargs: object) -> None:  # noqa: ARG001
+    def full(*args: object, **kwargs: object) -> None:
         raise ReceiptUnwritten("No space left on device", record=record)
 
     monkeypatch.setattr("caobunga.cli.execute_run", full)
@@ -1913,7 +2348,7 @@ def test_run_dumps_every_record_not_just_the_first(monkeypatch: pytest.MonkeyPat
     first = _sample_run()
     second = _sample_run(task_id="CBN-012", summary="second close")
 
-    def two_closes(*args: object, **kwargs: object) -> RunRecord:  # noqa: ARG001
+    def two_closes(*args: object, **kwargs: object) -> RunRecord:
         on_run = kwargs["on_run"]
         assert callable(on_run)
         on_run(first)
@@ -1931,7 +2366,7 @@ def test_run_does_not_dump_the_same_record_twice(monkeypatch: pytest.MonkeyPatch
     """A ReportError from a close's card write carries an already-dumped record."""
     record = _sample_run()
 
-    def flush_fails(*args: object, **kwargs: object) -> RunRecord:  # noqa: ARG001
+    def flush_fails(*args: object, **kwargs: object) -> RunRecord:
         on_run = kwargs["on_run"]
         assert callable(on_run)
         on_run(record)
@@ -1950,7 +2385,7 @@ def test_run_dumps_each_distinct_close(
     first = _sample_run(task_id="CBN-011")
     second = _sample_run(task_id="CBN-011", summary="a later close")
 
-    def two_closes(*args: object, **kwargs: object) -> RunRecord:  # noqa: ARG001
+    def two_closes(*args: object, **kwargs: object) -> RunRecord:
         on_run = kwargs["on_run"]
         assert callable(on_run)
         on_run(first)
@@ -1962,7 +2397,9 @@ def test_run_dumps_each_distinct_close(
     assert result.output.count("run:") == 2
 
 
-def _new_rows_baseline(caobunga_home: Path, rows: list[NewRow] | None) -> None:
+def _new_rows_baseline(
+    caobunga_home: Path, rows: list[NewRow] | None, candidates: str | None = None
+) -> None:
     """A run record carrying the new-row measurement `caobunga status` reports."""
     Store(caobunga_home).write_run(
         RunRecord(
@@ -1974,13 +2411,27 @@ def _new_rows_baseline(caobunga_home: Path, rows: list[NewRow] | None) -> None:
             closed_at=utc_now(),
             summary="baseline",
             new_rows=rows,
+            unattended_candidates=candidates,
         )
     )
 
 
+NEW_ROWS_PLAN = """# sample
+
+## High
+
+- [ ] **CBN-014** [light] | still-unmarked — filed, never seeded.
+- [ ] **CBN-015** [light] [unattended] | still-marked — filed and seeded.
+
+## Completed
+
+- [x] **CBN-016** [light] | closed-since — Completed 2026-11-10.
+"""
+
+
 def test_status_names_the_rows_the_last_run_filed(tmp_path: Path, caobunga_home: Path) -> None:
     """CBN-138.3: a drain's discoveries surface before the picker denies them."""
-    repo = _flaitron_repo(tmp_path, DRIFTED_PLAN)
+    repo = _flaitron_repo(tmp_path, NEW_ROWS_PLAN)
     runner = _runner()
     assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
     _new_rows_baseline(
@@ -1994,6 +2445,96 @@ def test_status_names_the_rows_the_last_run_filed(tmp_path: Path, caobunga_home:
     assert "1 unmarked" in one.output
     assert "CBN-014  unmarked — seed [unattended] to dispatch" in one.output
     assert "CBN-015  marked" in one.output
+
+
+def test_status_new_rows_say_when_a_filed_row_closed_or_left_the_plan(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-482: no seed hint on a row that cannot dispatch; only open rows count as unmarked."""
+    repo = _flaitron_repo(tmp_path, NEW_ROWS_PLAN)
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _new_rows_baseline(
+        caobunga_home,
+        [NewRow(task_id="CBN-014"), NewRow(task_id="CBN-016"), NewRow(task_id="CBN-017")],
+    )
+
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert one.exit_code == 0
+    assert "new rows: 3 filed during the last run" in one.output
+    assert "1 unmarked" in one.output
+    assert "CBN-014  unmarked — seed [unattended] to dispatch" in one.output
+    assert "CBN-016  closed\n" in one.output
+    assert "CBN-017  not in the plan\n" in one.output
+    assert "CBN-016  unmarked" not in one.output
+    assert "CBN-017  unmarked" not in one.output
+
+
+def test_format_new_rows_without_a_plan_prints_every_row_as_observed() -> None:
+    """CBN-482: `tasks=None` (unreadable plan) must not mislabel rows as missing."""
+    record = RunRecord(
+        project="webapp",
+        task_id="CBN-002",
+        outcome=Outcome.CLOSED,
+        suite=green_suite(),
+        commit_sha="c" * 40,
+        closed_at=utc_now(),
+        summary="baseline",
+        new_rows=[NewRow(task_id="CBN-014")],
+    )
+
+    lines = status_render.format_new_rows(record)
+
+    assert "1 unmarked" in lines[0]
+    assert lines[1] == "  CBN-014  unmarked — seed [unattended] to dispatch"
+
+
+def test_status_prints_the_last_runs_unattended_candidates_beside_new_rows(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-519: report-only, right after the new-rows block; silent when unrecorded."""
+    repo = _flaitron_repo(tmp_path, NEW_ROWS_PLAN)
+    plan = (repo / ".flaitron" / "PLAN.md").read_text(encoding="utf-8")
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _new_rows_baseline(caobunga_home, [NewRow(task_id="CBN-014")], "CBN-014, CBN-015")
+
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert one.exit_code == 0
+    lines = one.output.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("unattended candidates:"))
+    assert lines[at].startswith("unattended candidates: CBN-014, CBN-015 (CBN-002, ")
+    assert lines[at - 1] == "  CBN-014  unmarked — seed [unattended] to dispatch"
+    assert (repo / ".flaitron" / "PLAN.md").read_text(encoding="utf-8") == plan
+
+
+def test_status_is_silent_on_unattended_candidates_the_record_lacks(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    repo = _flaitron_repo(tmp_path, NEW_ROWS_PLAN)
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _new_rows_baseline(caobunga_home, [NewRow(task_id="CBN-014")])
+
+    quiet = runner.invoke(cli, ["status", "webapp"])
+    assert quiet.exit_code == 0
+    assert "unattended candidates:" not in quiet.output
+
+
+def test_status_keeps_unattended_candidates_when_the_plan_is_unreadable(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """The line reads the record alone, so an unreadable PLAN does not cost it."""
+    repo = _flaitron_repo(tmp_path, NEW_ROWS_PLAN)
+    runner = _runner()
+    assert runner.invoke(cli, ["register", str(repo)]).exit_code == 0
+    _new_rows_baseline(caobunga_home, None, "CBN-014")
+    (repo / ".flaitron" / "PLAN.md").write_bytes(b"\xff\xfe not utf-8")
+
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert one.exit_code == 0
+    assert "coverage: (unreadable)" in one.output
+    assert "unattended candidates: CBN-014 (CBN-002, " in one.output
 
 
 def test_status_states_that_the_last_run_filed_nothing(tmp_path: Path, caobunga_home: Path) -> None:
@@ -2010,7 +2551,7 @@ def test_status_states_that_the_last_run_filed_nothing(tmp_path: Path, caobunga_
 
 def test_status_states_when_no_run_record_carries_a_measurement(
     tmp_path: Path,
-    caobunga_home: Path,  # noqa: ARG001
+    caobunga_home: Path,
 ) -> None:
     repo = _flaitron_repo(tmp_path, DRIFTED_PLAN)
     runner = _runner()
@@ -2103,7 +2644,7 @@ def test_the_report_reads_note_ownership_from_the_last_run(
     assert "every blocking line is a flaitron filing artifact" in after.output
 
 
-def test_operator_dirt_draws_no_filing_note(tmp_path: Path, caobunga_home: Path) -> None:  # noqa: ARG001
+def test_operator_dirt_draws_no_filing_note(tmp_path: Path, caobunga_home: Path) -> None:
     """The affix must not leak onto a tree the predicate did not clear."""
     repo = _git_flaitron_repo(tmp_path, TREE_PLAN)
     (repo / "scratch.txt").write_text("operator edit\n", encoding="utf-8")
@@ -2154,10 +2695,34 @@ def test_run_red_suite_keeps_exit_zero_but_exposes_unsuccessful_receipt(
     assert result.exit_code == 0, result.output
     assert result.output.count("run:\n") == 1
     assert "outcome: closed" in result.output
-    assert "invocation: incomplete — suite; successful=false" in result.output
+    assert "invocation: incomplete — stop=suite; successful=false" in result.output
     assert "invocation-record:" in result.output and "recovery:" in result.output
     (path,) = (caobunga_home / "invocations").glob("*.yaml")
     receipt = store.load_invocation(path.stem)
     run = store.last_run("app")
     assert run is not None
     assert not receipt.successful and receipt.last_commit_sha == run.commit_sha
+
+
+def test_status_names_a_baseline_red_streak_on_both_forms(
+    tmp_path: Path, caobunga_home: Path
+) -> None:
+    """CBN-472: repeated baseline refusals print one line per form, from receipts alone."""
+    runner = _runner()
+    for slug in ("webapp", "quiet"):
+        (tmp_path / slug).mkdir()
+        assert runner.invoke(cli, ["register", str(tmp_path / slug)]).exit_code == 0
+    store = Store(caobunga_home)
+    first = datetime(2026, 11, 5, 2, 14, tzinfo=UTC)
+    _finished_receipt(store, "webapp", first, StopReason.BASELINE)
+    _finished_receipt(store, "webapp", first + timedelta(hours=23), StopReason.BASELINE)
+
+    one = runner.invoke(cli, ["status", "webapp"])
+    assert one.exit_code == 0, one.output
+    assert "baseline red since 2026-11-05T02:14:00Z (2 refusals)" in one.output.splitlines()
+    fleet = runner.invoke(cli, ["status"])
+    assert fleet.exit_code == 0, fleet.output
+    footers = [line for line in fleet.output.splitlines() if "baseline red" in line]
+    assert footers == ["webapp: baseline red since 2026-11-05T02:14:00Z (2 refusals)"]
+    quiet = runner.invoke(cli, ["status", "quiet"])
+    assert "baseline red" not in quiet.output
